@@ -15,5 +15,5 @@ install_bundle() {   # $1 = source folder, $2 = destination folder
 
 install_bundle "$here/VST3/$name.vst3" "$HOME/.vst3"
 install_bundle "$here/LV2/$name.lv2" "$HOME/.lv2"
-chmod +x "$here/Standalone/$name" 2>/dev/null || true
+chmod +x "$here/Standalone/OpenVocalStudio" 2>/dev/null || true
 echo "Done. Rescan plugins in your DAW."

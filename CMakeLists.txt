@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.22)
 
-project(VocalStudio VERSION 1.3.2 LANGUAGES C CXX)
+project(VocalStudio VERSION 1.3.11 LANGUAGES C CXX)
 
 # Product name shown to users (files, window, DAW). The CMake target, the plugin codes (Vcst / Vcsp)
 # and the saved-state tag must never change, so the VST3 IDs stay the same and old projects load.
@@ -71,6 +71,12 @@ target_sources(VocalStudio PRIVATE ${VS_SOURCES})
 # JUCE's own MP3 decoder does it there (part of JUCE, under the same AGPLv3).
 set(VS_DEFS JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0 JUCE_VST3_CAN_REPLACE_VST2=0 JUCE_DISPLAY_SPLASH_SCREEN=0
     $<$<PLATFORM_ID:Linux>:JUCE_USE_MP3AUDIOFORMAT=1>)
+# Linux app file without spaces (easier to start from a terminal); the window title, settings and
+# plugin names keep the product name. Windows keeps "Open Vocal Studio.exe".
+if(UNIX AND NOT APPLE)
+    set_target_properties(VocalStudio_Standalone PROPERTIES OUTPUT_NAME "OpenVocalStudio")
+endif()
+
 target_compile_definitions(VocalStudio PUBLIC ${VS_DEFS})
 
 # ---- ASIO for the standalone app: Steinberg's ASIO SDK in external/asiosdk, used under GPLv3 ----
@@ -97,7 +103,7 @@ option(VS_BUILD_TESTS "Build the test programs" ON)
 if(VS_BUILD_TESTS)
     juce_add_console_app(VocalTest PRODUCT_NAME "VocalTest")
     target_sources(VocalTest PRIVATE Tests/VocalTest.cpp ${VS_SOURCES})
-    target_compile_definitions(VocalTest PRIVATE ${VS_DEFS} JUCE_MODAL_LOOPS_PERMITTED=1)
+    target_compile_definitions(VocalTest PRIVATE ${VS_DEFS} JUCE_MODAL_LOOPS_PERMITTED=1 VS_PROFILE=1)   # VS_PROFILE: --diag-profile stage timing
     if(MSVC)
         target_link_options(VocalTest PRIVATE "/STACK:8388608")
     endif()

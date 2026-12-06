@@ -10,6 +10,7 @@ root="$(cd "$(dirname "$0")/.." && pwd)"
 ver="$(sed -n 's/^project(VocalStudio VERSION \([0-9.]*\).*/\1/p' "$root/CMakeLists.txt")"
 art="$root/build/VocalStudio_artefacts/Release"
 name="Open Vocal Studio"
+app="OpenVocalStudio"   # the Linux app file: no spaces
 dist="$root/dist"
 stage="$dist/$name $ver"
 zip="$dist/OpenVocalStudio-$ver-linux-x64-beta.zip"
@@ -23,11 +24,11 @@ echo "versions: vst3 moduleinfo $miV, lv2 minor.micro $lv2V"
 # ---- Stage (binaries stripped of debug symbols) ----
 rm -rf "$stage" "$zip"
 mkdir -p "$stage/Standalone" "$stage/VST3" "$stage/LV2"
-cp "$art/Standalone/$name" "$stage/Standalone/"
+cp "$art/Standalone/$app" "$stage/Standalone/"
 cp -R "$art/VST3/$name.vst3" "$stage/VST3/"
 cp -R "$art/LV2/$name.lv2" "$stage/LV2/"
-strip --strip-unneeded "$stage/Standalone/$name" "$stage/VST3/$name.vst3/Contents/x86_64-linux/$name.so" "$stage/LV2/$name.lv2/lib$name.so"
-chmod 755 "$stage/Standalone/$name"
+strip --strip-unneeded "$stage/Standalone/$app" "$stage/VST3/$name.vst3/Contents/x86_64-linux/$name.so" "$stage/LV2/$name.lv2/lib$name.so"
+chmod 755 "$stage/Standalone/$app"
 cp "$root/Tools/install-linux.sh" "$stage/install.sh"
 chmod 755 "$stage/install.sh"
 cp "$root/LICENSE.txt" "$root/THIRD-PARTY-NOTICES.txt" "$root/README.md" "$stage/"
@@ -55,11 +56,11 @@ echo "linux zip: $zip $(du -m "$zip" | cut -f1) MB"
 tmp="$(mktemp -d)"
 python3 -c "import zipfile,sys; zipfile.ZipFile(sys.argv[1]).extractall(sys.argv[2])" "$zip" "$tmp"
 ok=yes
-for f in "Standalone/$name" "VST3/$name.vst3/Contents/x86_64-linux/$name.so" "LV2/$name.lv2/lib$name.so" "LICENSE.txt" "THIRD-PARTY-NOTICES.txt" "install.sh" \
+for f in "Standalone/$app" "VST3/$name.vst3/Contents/x86_64-linux/$name.so" "LV2/$name.lv2/lib$name.so" "LICENSE.txt" "THIRD-PARTY-NOTICES.txt" "install.sh" \
          "LICENSE-DeepFilterNet-MIT.txt" "LICENSE-DeepFilterNet-APACHE.txt"; do
     cmp -s "$stage/$f" "$tmp/$name $ver/$f" || { echo "MISMATCH: $f" >&2; ok=no; }
 done
-glibc="$(objdump -T "$stage/Standalone/$name" "$stage/VST3/$name.vst3/Contents/x86_64-linux/$name.so" "$stage/LV2/$name.lv2/lib$name.so" | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -1)"
+glibc="$(objdump -T "$stage/Standalone/$app" "$stage/VST3/$name.vst3/Contents/x86_64-linux/$name.so" "$stage/LV2/$name.lv2/lib$name.so" | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -1)"
 echo "zip contents match: $ok; newest glibc symbol needed: $glibc"
 rm -rf "$tmp"
 [ "$ok" = yes ]

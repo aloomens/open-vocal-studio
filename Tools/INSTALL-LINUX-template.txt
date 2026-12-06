@@ -10,7 +10,7 @@ Contents
 --------
   VST3/Open Vocal Studio.vst3        The VST3 plugin (a folder - keep it whole)
   LV2/Open Vocal Studio.lv2          The LV2 plugin (a folder - keep it whole)
-  Standalone/Open Vocal Studio       The standalone app (runs from anywhere)
+  Standalone/OpenVocalStudio         The standalone app (runs from anywhere)
   install.sh                         Copies both plugins into your home folder
   README.md                          Full manual: signal chain, every control, tests
   MEASUREMENTS.md                    Measured latency, nulls, true peak, what each part does
@@ -42,9 +42,10 @@ the VST3 or the LV2, not both on one track: they sound the same.
 
 Use the standalone app
 ----------------------
-Run Standalone/Open Vocal Studio (double-click it, or start it from a
-terminal). If your file manager opens it as a file, right-click it and make
-it executable, or run: chmod +x "Standalone/Open Vocal Studio"
+Run Standalone/OpenVocalStudio (double-click it, or start it from a
+terminal: ./OpenVocalStudio). If your file manager opens it as a file,
+right-click it and make it executable, or run:
+    chmod +x Standalone/OpenVocalStudio
   1. Choose your audio input and output under Options > Audio/MIDI Settings...
      (ALSA "default" goes through PulseAudio/PipeWire; or use JACK).
   2. Sing through it with LIVE lit, or use the FILE strip: Open... a WAV,

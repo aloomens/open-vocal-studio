@@ -147,12 +147,25 @@ private:
     bool sizeReady = false;
 
     // header
+    // presets: the factory list and "My Presets", Save (a name bar) and Delete (click twice) (1.3.5)
+    static constexpr int kUserIdBase = 1000;
     juce::ComboBox presetBox;
+    juce::TextButton presetSave { "Save" }, presetDelete { "Delete" }, confirmSaveButton { "Save" }, cancelSaveButton { "Cancel" };
+    juce::TextEditor nameEditor;
+    juce::StringArray userPresetNames;
+    int deleteArmTicks = 0, rescanTicks = 0;
+    bool overwriteArmed = false;
+    void refreshPresetBox();
+    void updatePresetDisplay();
+    void showSaveBar (bool show);
+    void commitSave();
     ui::Choice mode;
     juce::TextButton analyzeButton { "ANALYZE" };
     ui::Switch compare;                          // PROCESSED / ORIGINAL: the lit one is what you hear
     juce::Label statusLabel, infoLabel;
     int statusTicks = 0;
+    // section ON switches (1.3.3; PITCH's is pitchOn)
+    ui::Toggle cleanOn, toneOn, eqOn, dynOn, spaceOn;
     // clean
     ui::Knob denoise, deroom, deplosive, rumble, inGain;
     // pitch
@@ -160,7 +173,7 @@ private:
     ui::Knob strength, speed, tolerance;
     ui::Choice key, scale;
     juce::TextButton useKeyButton { "Use Detected" };
-    juce::Label detectedLabel, pitchReadout;
+    juce::Label detectedLabel, pitchReadout, pitchTargets;    // pitchTargets: which notes correction uses (in PITCH's title row)
     std::array<std::unique_ptr<juce::TextButton>, 12> noteButtons;
     std::array<std::unique_ptr<juce::AudioProcessorValueTreeState::ButtonAttachment>, 12> noteAttach;
     // tone
@@ -171,11 +184,11 @@ private:
     std::array<std::unique_ptr<juce::AudioProcessorValueTreeState::SliderAttachment>, vs::VocalEq::kBands> eqAttach;
     std::array<juce::Label, vs::VocalEq::kBands> eqLabels;
     ui::Knob eqAmount, air;
-    juce::TextButton eqFlatButton { "Flat" };
+    juce::TextButton eqResetButton { "Reset EQ" };       // "Flat" before 1.3.3
     // dynamics
     ui::Knob rider, compAmt;
     ui::Meter riderMeter { "RIDE", ui::Meter::bipolar }, compMeter { "COMP", ui::Meter::reduction },
-              deessMeter { "S", ui::Meter::reduction }, plosiveMeter { "P", ui::Meter::reduction }, consonantMeter { "K", ui::Meter::reduction };
+              deessMeter { "S", ui::Meter::reduction }, plosiveMeter { "P", ui::Meter::reduction }, consonantMeter { "K", ui::Meter::reduction }, breathMeter { "B", ui::Meter::reduction };
     // output
     ui::Knob outGain;
     ui::Meter inMeter { "IN", ui::Meter::level }, outMeter { "OUT", ui::Meter::level }, limMeter { "LIM", ui::Meter::reduction };

@@ -9,6 +9,7 @@
 #include "TestSignals.h"
 #include <cstdio>
 #include <chrono>
+#include <thread>
 #include <functional>
 #include <map>
 #include <string>
@@ -447,6 +448,615 @@ void testDeessAndPlosive()
            << juce::String (vOn - vOff, 2) << " dB. De-plosive 80 %: a 60 Hz thump reduced " << juce::String (pOff - pOn, 1) << " dB.\n\n";
 }
 
+// Sung phrases with breaths between them: a quiet, formant-shaped noise (most of it 0.8-4 kHz, like an
+// inhale), 350 ms, 18 dB below the singing, over a faint room-noise floor. Plus one quiet sung note.
+struct BreathScene { std::vector<float> x; std::vector<std::pair<double, double>> breaths, phrases; std::pair<double, double> quietNote; };
+BreathScene breathScene (double fs)
+{
+    BreathScene s;
+    const double total = 9.0;
+    s.phrases = { { 0.3, 2.0 }, { 2.75, 2.0 }, { 5.2, 1.6 } };
+    std::vector<Note> notes;
+    for (auto [t0, d] : s.phrases) { notes.push_back ({ t0, d * 0.5, 57 }); notes.push_back ({ t0 + d * 0.5, d * 0.5, 60 }); }
+    s.x = voice (fs, notes, total, 20, 0.25);
+    const double vRms = rms (s.x, (size_t) (0.6 * fs), (size_t) (2.0 * fs));
+    s.quietNote = { 7.3, 1.2 };
+    auto q = voice (fs, { { s.quietNote.first, s.quietNote.second, 62 } }, total, 20, 0.25 * std::pow (10.0, -16.0 / 20.0), 11);
+    for (size_t i = 0; i < s.x.size(); ++i) s.x[i] += q[i];
+    s.breaths = { { 2.35, 0.35 }, { 4.8, 0.35 } };
+    Rng rng (5);
+    Reson r1, r2, r3; r1.set (1100, 500, fs); r2.set (2300, 700, fs); r3.set (3600, 900, fs);
+    vs::Biquad hp; hp.setHighPass (fs, 400, 0.7);
+    std::vector<float> b (s.x.size(), 0.0f);
+    for (auto [t0, d] : s.breaths)
+        for (int i = 0; i < (int) (d * fs); ++i)
+        {
+            const double w = rng.gauss();
+            const double y = r1.proc (w) + 0.7 * r2.proc (w) + 0.35 * r3.proc (w);
+            b[(size_t) (t0 * fs) + (size_t) i] = hp.process ((float) y, 0) * (float) std::sin (kPi * i / (d * fs));
+        }
+    const double bRms = rms (b, (size_t) (s.breaths[0].first * fs), (size_t) ((s.breaths[0].first + s.breaths[0].second) * fs));
+    const float bg = (float) (vRms * std::pow (10.0, -18.0 / 20.0) / bRms);
+    auto room = noise (fs, total, vRms * std::pow (10.0, -62.0 / 20.0), 3);
+    for (size_t i = 0; i < s.x.size(); ++i) s.x[i] += bg * b[i] + room[i];
+    return s;
+}
+
+void testBreath()
+{
+    std::printf ("\n-- breath --\n");
+    const double fs = 48000.0;
+    const auto sc = breathScene (fs);
+    auto runWith = [&] (float amount, bool track, int block = 512)
+    {
+        Rig r (fs, track, [&] (VocalStudioAudioProcessor& p) { neutral (p); set (p, IDs::breath, amount); });
+        const int L = r.p->getLatencySamples();
+        auto y = r.run (sc.x, block, L);
+        return std::vector<float> (y.begin() + L, y.begin() + L + (long) sc.x.size());
+    };
+    auto seg = [&] (const std::vector<float>& x, double t0, double t1) { return db (rms (x, (size_t) (t0 * fs), (size_t) (t1 * fs))); };
+    juce::String rep = "## Breath\n\nSung phrases with 350 ms breaths between them (formant-shaped noise, 18 dB below the singing) "
+                       "and a quiet sung note 16 dB down. Reduction = level with Breath on vs off.\n\n"
+                       "| Mode | Breath | Breaths down | Breath end (last 150 ms) down | Phrase onsets (first 150 ms) | Phrases | Quiet note |\n|---|---|---|---|---|---|---|\n";
+    for (bool track : { false, true })
+    {
+        const auto off = runWith (0, track);
+        for (float amount : { 50.0f, 100.0f })
+        {
+            const auto on = runWith (amount, track);
+            double bDown = 1e9, tailDown = 1e9, onset = 0, body = 0;
+            for (auto [t0, d] : sc.breaths)
+            {
+                bDown = std::min (bDown, seg (off, t0, t0 + d) - seg (on, t0, t0 + d));
+                tailDown = std::min (tailDown, seg (off, t0 + d - 0.15, t0 + d) - seg (on, t0 + d - 0.15, t0 + d));
+            }
+            for (auto [t0, d] : sc.phrases)
+            {
+                onset = std::max (onset, std::abs (seg (on, t0, t0 + 0.15) - seg (off, t0, t0 + 0.15)));
+                body = std::max (body, std::abs (seg (on, t0 + 0.15, t0 + d) - seg (off, t0 + 0.15, t0 + d)));
+            }
+            const double quiet = std::abs (seg (on, sc.quietNote.first, sc.quietNote.first + sc.quietNote.second)
+                                         - seg (off, sc.quietNote.first, sc.quietNote.first + sc.quietNote.second));
+            const juce::String mode = track ? "Track" : "Mix";
+            note (mode + " " + juce::String ((int) amount) + " %: breaths " + juce::String (bDown, 1) + " dB down (end " + juce::String (tailDown, 1)
+                  + "), phrase onsets " + juce::String (onset, 2) + " dB, phrases " + juce::String (body, 2) + " dB, quiet note " + juce::String (quiet, 2) + " dB");
+            const double want = amount * 0.01 * vs::BreathControl::kMaxDb;
+            if (! track) check (bDown > want * 0.75, mode + " mode, Breath " + juce::String ((int) amount) + " %: the whole breath is turned down (at least 75 % of " + juce::String (want, 0) + " dB)");
+            check (tailDown > want * 0.75, mode + " mode, Breath " + juce::String ((int) amount) + " %: the end of the breath is turned down");
+            check (onset < 0.5 && body < 0.1, mode + " mode, Breath " + juce::String ((int) amount) + " %: the singing is left alone (onsets < 0.5 dB, phrases < 0.1 dB)");
+            check (quiet < 0.1, mode + " mode, Breath " + juce::String ((int) amount) + " %: a quiet sung note is not taken for a breath");
+            rep << "| " << mode << " | " << (int) amount << " % | " << juce::String (bDown, 1) << " dB | " << juce::String (tailDown, 1) << " dB | "
+                << juce::String (onset, 2) << " dB | " << juce::String (body, 2) << " dB | " << juce::String (quiet, 2) << " dB |\n";
+        }
+    }
+    // the same at every buffer size
+    {
+        const auto a = runWith (100, false, 512), b = runWith (100, false, 61);
+        double md = 0; for (size_t i = 0; i < a.size(); ++i) md = std::max (md, (double) std::abs (a[i] - b[i]));
+        check (md == 0.0, "Breath 100 %: bit-identical at buffer sizes 512 and 61");
+    }
+    // real speech (pauses, breaths, unvoiced consonants): how much of the time it acts
+    const auto sp = loadSpeech (fs);
+    if (! sp.empty())
+    {
+        Rig r (fs, false, [&] (VocalStudioAudioProcessor& p) { neutral (p); set (p, IDs::breath, 100); });
+        const int L = r.p->getLatencySamples();
+        size_t acting = 0, blocks = 0;
+        r.run (sp, 480, L, nullptr, [&] (int64_t) { if (r.p->meters.breath.load() < -3.0f) ++acting; ++blocks; });
+        note ("real speech, Breath 100 %: turned down more than 3 dB " + juce::String (juce::roundToInt (100.0 * (double) acting / (double) std::max<size_t> (1, blocks))) + " % of the time");
+    }
+    report << rep << "\nThe detector hears the input before the stages that delay it, so in Mix mode it knows a breath is one before it "
+                     "starts and turns all of it down; in Track mode it acts once it has heard about 100 ms of it.\n\n";
+}
+
+// --diag-breathfile F [--amount N] [--track]: a real recording with only Breath on. Lists every stretch it turned
+// down (time, length, depth, the input level there relative to the singing, and how much of it YIN hears a pitch in)
+// and writes test-output/breath-<file>.wav.
+void diagnoseBreathFile (const juce::StringArray& args)
+{
+    juce::String path; float amount = 100; bool track = false; double at = -1, grAt = -1;
+    for (int i = 0; i < args.size(); ++i)
+    {
+        if (args[i] == "--amount" && i + 1 < args.size()) amount = args[++i].getFloatValue();
+        else if (args[i] == "--at" && i + 1 < args.size()) at = args[++i].getDoubleValue();
+        else if (args[i] == "--gr" && i + 1 < args.size()) grAt = args[++i].getDoubleValue();
+        else if (args[i] == "--track") track = true;
+        else if (! args[i].startsWith ("--")) path = args[i];
+    }
+    VocalStudioAudioProcessor loader;
+    const auto err = loader.loadFileTake (juce::File (path));
+    const auto* t = loader.player.getTake();
+    if (err.isNotEmpty() || t == nullptr) { std::printf ("%s: %s\n", path.toRawUTF8(), err.toRawUTF8()); return; }
+    const double fs = t->rate;
+    std::vector<float> x ((size_t) t->audio.getNumSamples());
+    for (size_t i = 0; i < x.size(); ++i)
+    {
+        float s = 0; for (int c = 0; c < t->audio.getNumChannels(); ++c) s += t->audio.getSample (c, (int) i);
+        x[i] = s / (float) t->audio.getNumChannels();
+    }
+    if (at >= 0)    // --at T: the detector's frames from T - 0.5 s to T + 1 s (the time is the frame's center)
+    {
+        vs::BreathControl bc; bc.prepare (fs, 0); bc.setAmount (amount * 0.01f);
+        std::vector<float> dummy (1);
+        const int W = fs < 64000.0 ? 4096 : 8192, hop = W / 8;
+        for (size_t i = 0; i < x.size() && (double) i / fs < at + 1.0 + (double) W / fs; ++i)
+        {
+            dummy[0] = 0.0f; bc.process (&x[i], dummy.data(), 1);
+            if ((i + 1) % (size_t) hop == 0)
+            {
+                const double tc = ((double) i + 1 - W / 2) / fs;
+                if (tc >= at - 0.5)
+                {
+                    const auto& f = bc.lastFrame;
+                    std::printf ("%7.3f  lvl %6.1f  ref %6.1f  bg %6.1f  per %4.2f  lo-hi %+5.1f  sib %4.2f  %s\n", tc, f.levelDb, f.voiceRefDb, f.floorDb,
+                                 f.periodicity, f.lowVsHighDb, f.sibRatio, f.kind == 0 ? "VOICE" : f.kind == 1 ? "breath" : "-");
+                }
+            }
+        }
+        return;
+    }
+    Rig off (fs, track, [&] (VocalStudioAudioProcessor& p) { neutral (p); });
+    Rig on (fs, track, [&] (VocalStudioAudioProcessor& p) { neutral (p); set (p, IDs::breath, amount); });
+    const int L = on.p->getLatencySamples();
+    auto yo = off.run (x, 512, L), yn = on.run (x, 512, L);
+    std::vector<float> a (yo.begin() + L, yo.begin() + L + (long) x.size()), b (yn.begin() + L, yn.begin() + L + (long) x.size());
+    // gain reduction every 5 ms
+    const size_t h = (size_t) (0.005 * fs);
+    std::vector<double> gr;
+    for (size_t i = 0; i + h <= a.size(); i += h)
+    {
+        const double ea = rms (a, i, i + h), eb = rms (b, i, i + h);
+        gr.push_back (ea > 1e-7 ? db (ea) - db (std::max (eb, 1e-12)) : 0.0);
+    }
+    if (grAt >= 0)      // --gr T: the reduction every 20 ms from T - 0.5 s to T + 1 s, with the input level there
+    {
+        for (double tt = grAt - 0.5; tt < grAt + 1.0; tt += 0.02)
+        {
+            const size_t i0 = (size_t) (tt * fs), i1 = (size_t) ((tt + 0.02) * fs);
+            std::printf ("%7.3f  in %6.1f  off %6.1f  on %6.1f\n", tt, db (rms (x, i0, i1)), db (rms (a, i0, i1)), db (rms (b, i0, i1)));
+        }
+        return;
+    }
+    std::vector<double> tm; const auto f0 = yinTrack (x, fs, 0.005, tm);
+    // the singing's level: median of 50 ms RMS where YIN hears a pitch
+    std::vector<double> vl;
+    const size_t half = (size_t) (0.025 * fs);
+    for (size_t k = 0; k < f0.size(); ++k)
+        if (f0[k] > 0) { const size_t c = (size_t) (tm[k] * fs); if (c > half) vl.push_back (db (rms (x, c - half, c + half))); }
+    std::sort (vl.begin(), vl.end());
+    const double vMed = vl.empty() ? -20.0 : vl[vl.size() / 2];
+    std::printf ("%s (%.1f s, %.0f Hz), Breath %.0f %%, %s mode. Singing (median, 50 ms) %.1f dBFS\n", t->name.toRawUTF8(), x.size() / fs, fs, amount, track ? "Track" : "Mix", vMed);
+    int events = 0; double totalSec = 0, pitchedSec = 0;
+    for (size_t k = 0; k < gr.size();)
+    {
+        if (gr[k] < 2.0) { ++k; continue; }
+        size_t e = k; double mx = 0;
+        while (e < gr.size() && gr[e] >= 1.0) { mx = std::max (mx, gr[e]); ++e; }
+        const double t0 = (double) (k * h) / fs, t1 = (double) (e * h) / fs;
+        int pitched = 0, n = 0;
+        for (size_t j = 0; j < tm.size(); ++j) if (tm[j] >= t0 && tm[j] < t1) { ++n; if (f0[j] > 0) ++pitched; }
+        const double lv = db (rms (x, (size_t) (t0 * fs), (size_t) (t1 * fs))) - vMed;
+        std::printf ("  %3d:%05.2f  %4.0f ms  -%4.1f dB  input %+5.1f dB  pitched %3.0f %%\n", (int) (t0 / 60), std::fmod (t0, 60.0), (t1 - t0) * 1000, mx, lv, n ? 100.0 * pitched / n : 0.0);
+        ++events; totalSec += t1 - t0; pitchedSec += (t1 - t0) * (n ? (double) pitched / n : 0.0);
+        k = e;
+    }
+    std::printf ("  %d stretches, %.1f s in all; %.2f s of it where YIN hears a pitch\n", events, totalSec, pitchedSec);
+    const auto dir = juce::File::getCurrentWorkingDirectory().getChildFile ("test-output");
+    const auto wavFile = dir.getChildFile ("breath-" + juce::File::createLegalFileName (juce::File (path).getFileNameWithoutExtension()) + (track ? "-Track" : "") + ".wav");
+    wavFile.deleteFile();
+    juce::WavAudioFormat wav;
+    std::unique_ptr<juce::OutputStream> os (wavFile.createOutputStream());
+    std::unique_ptr<juce::AudioFormatWriter> w (os != nullptr ? wav.createWriterFor (os.get(), fs, 1, 24, {}, 0) : nullptr);
+    if (w != nullptr) { os.release(); const float* ch[] { b.data() }; w->writeFromFloatArrays (ch, 1, (int) b.size()); }
+    std::printf ("  written: %s\n", wavFile.getFullPathName().toRawUTF8());
+}
+
+// --diag-controls F [--from S] [--len S] [--track]: how much each cleanup / tone / dynamics control actually does
+// to a real recording. Everything else neutral; each control alone at its default and at its maximum. Per 20 ms
+// and per octave band (63 Hz - 16 kHz): the change against the neutral run. Reports how much of the time it
+// changes some band by more than 1 dB and 3 dB, how far it goes (95th percentile), and in which band.
+void diagnoseControls (const juce::StringArray& args)
+{
+    juce::String path, only; double from = 20.0, len = 120.0; bool track = false;
+    for (int i = 0; i < args.size(); ++i)
+    {
+        if (args[i] == "--from" && i + 1 < args.size()) from = args[++i].getDoubleValue();
+        else if (args[i] == "--len" && i + 1 < args.size()) len = args[++i].getDoubleValue();
+        else if (args[i] == "--track") track = true;
+        else if (args[i] == "--only" && i + 1 < args.size()) only = args[++i];
+        else if (! args[i].startsWith ("--")) path = args[i];
+    }
+    VocalStudioAudioProcessor loader;
+    const auto err = loader.loadFileTake (juce::File (path));
+    const auto* t = loader.player.getTake();
+    if (err.isNotEmpty() || t == nullptr) { std::printf ("%s: %s\n", path.toRawUTF8(), err.toRawUTF8()); return; }
+    const double fs = t->rate;
+    const int s0 = (int) std::min ((double) t->audio.getNumSamples(), from * fs);
+    const int n = (int) std::min ((double) t->audio.getNumSamples() - s0, len * fs);
+    std::vector<float> x ((size_t) n);
+    for (int i = 0; i < n; ++i)
+    {
+        float s = 0; for (int c = 0; c < t->audio.getNumChannels(); ++c) s += t->audio.getSample (c, s0 + i);
+        x[(size_t) i] = s / (float) t->audio.getNumChannels();
+    }
+    std::printf ("%s, %.0f-%.0f s, %s mode\n", t->name.toRawUTF8(), from, from + n / fs, track ? "Track" : "Mix");
+
+    const double bands[] { 63, 125, 250, 500, 1000, 2000, 4000, 8000, 16000 };
+    constexpr int nb = 9;
+    const int hop = (int) (0.02 * fs), frames = n / hop;
+    // band levels (dB) per 20 ms frame
+    auto analyze = [&] (const std::vector<float>& y)
+    {
+        std::vector<std::array<float, 9>> lv ((size_t) frames);
+        for (int b = 0; b < nb; ++b)
+        {
+            vs::Biquad hp, lp;
+            const double lo = bands[b] / std::sqrt (2.0), hi = std::min (bands[b] * std::sqrt (2.0), fs * 0.45);
+            hp.setHighPass (fs, lo, 0.7); lp.setLowPass (fs, hi, 0.7);
+            vs::Biquad hp2 = hp, lp2 = lp;
+            double e = 0; int k = 0, f = 0;
+            for (int i = 0; i < frames * hop; ++i)
+            {
+                const float s = lp2.process (lp.process (hp2.process (hp.process (y[(size_t) i], 0), 0), 0), 0);
+                e += (double) s * s;
+                if (++k == hop) { lv[(size_t) f++][(size_t) b] = (float) (10.0 * std::log10 (e / hop + 1e-20)); e = 0; k = 0; }
+            }
+        }
+        return lv;
+    };
+    auto render = [&] (std::function<void (VocalStudioAudioProcessor&)> setup)
+    {
+        Rig r (fs, track, [&] (VocalStudioAudioProcessor& p) { neutral (p); if (setup) setup (p); });
+        const int L = r.p->getLatencySamples();
+        auto y = r.run (x, 512, L);
+        return std::vector<float> (y.begin() + L, y.begin() + L + (long) n);
+    };
+    const auto ref = analyze (render ({}));
+    // frames with sound in them: some band within 50 dB of the loudest frame's loudest band
+    float top = -200; for (auto& f : ref) for (float v : f) top = std::max (top, v);
+
+    struct Ctl { const char* id; const char* name; float def, max; const char* unit; };
+    const Ctl ctls[] {
+        { IDs::denoise, "Denoise", 60, 100, "%" }, { IDs::deroom, "De-room", 30, 100, "%" }, { IDs::deplosive, "De-plosive", 50, 100, "%" },
+        { IDs::rumble, "Rumble Cut", 80, 300, "Hz" }, { IDs::resonance, "Resonance", 40, 100, "%" }, { IDs::smooth, "Smooth", 30, 100, "%" },
+        { IDs::deess, "De-ess", 40, 100, "%" }, { IDs::consonant, "Consonant", 30, 100, "%" }, { IDs::breath, "Breath", 30, 100, "%" },
+        { IDs::air, "Air", 1.5f, 6, "dB" }, { IDs::rider, "Rider", 4, 12, "dB" }, { IDs::comp, "Compress", 40, 100, "%" } };
+    std::printf ("\n| Control | Setting | Time changed > 1 dB | > 3 dB | 95th pct change | Most in band | Overall level |\n|---|---|---|---|---|---|---|\n");
+    for (const auto& c : ctls)
+        if (only.isEmpty() || only == c.name)
+        for (float v : { c.def, c.max })
+        {
+            const auto lv = analyze (render ([&] (VocalStudioAudioProcessor& p) { set (p, c.id, v); }));
+            int active = 0, c1 = 0, c3 = 0; std::vector<float> mx; std::array<double, 9> bandSum {};
+            double eOn = 0, eOff = 0;
+            for (int f = 0; f < frames; ++f)
+            {
+                float m = 0; bool any = false;
+                for (int b = 0; b < nb; ++b)
+                {
+                    const float r = ref[(size_t) f][(size_t) b], o = lv[(size_t) f][(size_t) b];
+                    eOff += std::pow (10.0, r / 10.0); eOn += std::pow (10.0, o / 10.0);
+                    if (r < top - 50.0f) continue;
+                    any = true;
+                    const float d = std::abs (o - r);
+                    m = std::max (m, d);
+                    bandSum[(size_t) b] += d;
+                }
+                if (! any) continue;
+                ++active; mx.push_back (m);
+                if (m > 1.0f) ++c1;
+                if (m > 3.0f) ++c3;
+            }
+            std::sort (mx.begin(), mx.end());
+            const float p95 = mx.empty() ? 0.0f : mx[(size_t) (0.95 * (mx.size() - 1))];
+            int bb = 0; for (int b = 1; b < nb; ++b) if (bandSum[(size_t) b] > bandSum[(size_t) bb]) bb = b;
+            const juce::String band = bands[bb] >= 1000 ? juce::String (bands[bb] / 1000.0, 0) + " kHz" : juce::String ((int) bands[bb]) + " Hz";
+            std::printf ("| %s | %g %s | %.0f %% | %.0f %% | %.1f dB | %s | %+.1f dB |\n", c.name, v, c.unit, 100.0 * c1 / std::max (1, active),
+                         100.0 * c3 / std::max (1, active), p95, band.toRawUTF8(), 10.0 * std::log10 (eOn / std::max (eOff, 1e-30)));
+            std::fflush (stdout);
+        }
+}
+
+// --diag-sib F: the sibilance the de-esser should see in a recording. Per 10 ms: energy 4.5-13 kHz vs 80 Hz-16 kHz
+// (the de-esser's sibRatio) and the sibilant band's level against the singing (median voiced level).
+void diagnoseSibilance (const juce::StringArray& args)
+{
+    VocalStudioAudioProcessor loader;
+    const auto err = loader.loadFileTake (juce::File (args[0]));
+    const auto* t = loader.player.getTake();
+    if (err.isNotEmpty() || t == nullptr) return;
+    const double fs = t->rate;
+    std::vector<float> x ((size_t) t->audio.getNumSamples());
+    for (size_t i = 0; i < x.size(); ++i) x[i] = t->audio.getSample (0, (int) i);
+    auto band = [&] (double lo, double hi)
+    {
+        vs::Biquad a, b, c, d; a.setHighPass (fs, lo, 0.7); b = a; c.setLowPass (fs, std::min (hi, 0.45 * fs), 0.7); d = c;
+        std::vector<float> y (x.size());
+        for (size_t i = 0; i < x.size(); ++i) y[i] = d.process (c.process (b.process (a.process (x[i], 0), 0), 0), 0);
+        return y;
+    };
+    const auto sib = band (4500, 13000), tot = band (80, 16000);
+    const size_t h = (size_t) (0.01 * fs);
+    std::vector<float> rat, sDb, tDb;
+    for (size_t i = 0; i + h <= x.size(); i += h)
+    {
+        const double es = rms (sib, i, i + h), et = rms (tot, i, i + h);
+        if (et < 1e-5) continue;
+        rat.push_back ((float) (es * es / (et * et))); sDb.push_back ((float) db (es)); tDb.push_back ((float) db (et));
+    }
+    std::vector<float> loud; for (float v : tDb) loud.push_back (v);
+    std::sort (loud.begin(), loud.end());
+    const float vRef = loud[(size_t) (loud.size() * 0.8)];        // ~ the singing's level (80th percentile)
+    std::printf ("frames %d, singing level (80th pct of 10 ms frames) %.1f dBFS\n", (int) rat.size(), vRef);
+    int n3 = 0, n2 = 0, n1 = 0; std::vector<float> rel;
+    for (size_t k = 0; k < rat.size(); ++k)
+    {
+        if (rat[k] > 0.3f) { ++n3; rel.push_back (sDb[k] - vRef); }
+        if (rat[k] > 0.2f) ++n2;
+        if (rat[k] > 0.1f) ++n1;
+    }
+    std::sort (rel.begin(), rel.end());
+    std::printf ("frames with sibRatio > 0.3: %d (%.1f %%), > 0.2: %d, > 0.1: %d\n", n3, 100.0 * n3 / rat.size(), n2, n1);
+    if (! rel.empty())
+        std::printf ("their sibilant-band level vs the singing: median %.1f dB, 90th pct %.1f dB, max %.1f dB\n",
+                     rel[rel.size() / 2], rel[(size_t) (rel.size() * 0.9)], rel.back());
+    // the loudest 1 % of sibilant-band frames, whatever their ratio
+    std::vector<std::pair<float, float>> bySib; for (size_t k = 0; k < rat.size(); ++k) bySib.push_back ({ sDb[k], rat[k] });
+    std::sort (bySib.begin(), bySib.end());
+    const auto& p99 = bySib[(size_t) (bySib.size() * 0.99)];
+    std::printf ("loudest 1 %% of the sibilant band: %.1f dB vs the singing, sibRatio there %.2f\n", p99.first - vRef, p99.second);
+}
+
+// De-ess at real levels: sung notes with S sounds between them (5-10 kHz noise, 150 ms) at the levels measured
+// on a real lead vocal: a typical S 21 dB below the singing, a loud one 10 dB below (1.3.7 and earlier needed an
+// S within 6 dB of the singing and did nothing on real recordings).
+void testDeessRealLevels()
+{
+    std::printf ("\n-- de-esser at real S levels --\n");
+    const double fs = 48000.0;
+    std::vector<Note> notes { { 0.2, 1.3, 57 }, { 1.7, 1.3, 60 }, { 3.2, 1.3, 59 }, { 4.7, 1.3, 57 } };
+    auto v = voice (fs, notes, 6.2, 20, 0.25);
+    const double vRms = rms (v, (size_t) (0.5 * fs), (size_t) (1.3 * fs));
+    Rng rng (31);
+    vs::Biquad bp1, bp2; bp1.setHighPass (fs, 5000, 0.7); bp2.setLowPass (fs, 10000, 0.7);
+    const double sTimes[] { 1.52, 3.02, 4.52 };
+    const double sRel[] { -21.0, -10.0, -21.0 };
+    std::vector<float> in = v;
+    for (int s = 0; s < 3; ++s)
+    {
+        std::vector<float> b ((size_t) (0.15 * fs));
+        for (size_t i = 0; i < b.size(); ++i) b[i] = bp2.process (bp1.process (rng.gauss(), 0), 0) * (float) std::sin (kPi * (double) i / (double) b.size());
+        const double g = vRms * std::pow (10.0, sRel[s] / 20.0) / rms (b, 0, b.size());
+        for (size_t i = 0; i < b.size(); ++i) in[(size_t) (sTimes[s] * fs) + i] += (float) g * b[i];
+    }
+    auto runWith = [&] (float de)
+    {
+        Rig r (fs, false, [&] (VocalStudioAudioProcessor& p) { neutral (p); set (p, IDs::deess, de); });
+        const int L = r.p->getLatencySamples();
+        auto y = r.run (in, 512, L);
+        return std::vector<float> (y.begin() + L, y.begin() + L + (long) in.size());
+    };
+    auto bandDb = [&] (const std::vector<float>& x, double t0, double t1, double lo, double hi)
+    {
+        vs::Biquad a, b; a.setHighPass (fs, lo, 0.7); b.setLowPass (fs, hi, 0.7);
+        double e = 0; size_t n = 0;
+        for (size_t i = 0; i < x.size(); ++i) { const float s = b.process (a.process (x[i], 0), 0); if (i > t0 * fs && i < t1 * fs) { e += s * s; ++n; } }
+        return db (std::sqrt (e / (double) n));
+    };
+    const auto off = runWith (0);
+    juce::String rep = "## De-esser at real S levels\n\nS sounds (5-10 kHz, 150 ms) between sung notes, at the levels measured on a real "
+                       "lead vocal: typical 21 dB below the singing, loud 10 dB below.\n\n| De-ess | Typical S down | Loud S down | Vowels |\n|---|---|---|---|\n";
+    for (float de : { 40.0f, 100.0f })
+    {
+        const auto on = runWith (de);
+        const double typ = std::min (bandDb (off, 1.54, 1.65, 5000, 10000) - bandDb (on, 1.54, 1.65, 5000, 10000),
+                                     bandDb (off, 4.54, 4.65, 5000, 10000) - bandDb (on, 4.54, 4.65, 5000, 10000));
+        const double loud = bandDb (off, 3.04, 3.15, 5000, 10000) - bandDb (on, 3.04, 3.15, 5000, 10000);
+        double vow = 0;
+        for (const auto& nt : notes) vow = std::max (vow, std::abs (bandDb (on, nt.startSec + 0.2, nt.startSec + nt.durSec - 0.2, 150, 12000)
+                                                                   - bandDb (off, nt.startSec + 0.2, nt.startSec + nt.durSec - 0.2, 150, 12000)));
+        note ("De-ess " + juce::String ((int) de) + " %: typical S " + juce::String (typ, 1) + " dB down, loud S " + juce::String (loud, 1)
+              + " dB down, vowels changed " + juce::String (vow, 2) + " dB");
+        if (de < 50) { check (typ > 1.0, "De-ess 40 %: a typical S is turned down (more than 1 dB)"); check (loud > 5.0, "De-ess 40 %: a loud S is turned down more than 5 dB"); }
+        else { check (typ > 6.0, "De-ess 100 %: a typical S is turned down more than 6 dB"); check (loud > 12.0, "De-ess 100 %: a loud S is turned down more than 12 dB"); }
+        check (vow < 0.3, "De-ess " + juce::String ((int) de) + " %: the vowels are left alone (< 0.3 dB)");
+        rep << "| " << (int) de << " % | " << juce::String (typ, 1) << " dB | " << juce::String (loud, 1) << " dB | " << juce::String (vow, 2) << " dB |\n";
+    }
+    report << rep << "\n";
+}
+
+// A sung line whose vowel changes from note to note (a, i, u, e: the formants move, as in real singing).
+// ring > 0: one note (the 5th, an "ah") also rings: a narrow resonance (+ring dB, Q 12) at 2.8 kHz, as when a harmonic
+// lands on a mic or room mode.
+std::vector<float> vowelLine (double fs, double ringDb = 0.0, double vibCents = 20.0, double noteSec = 0.6, double gapSec = 0.0)
+{
+    const double V[4][3] { { 700, 1220, 2600 }, { 300, 2300, 3000 }, { 320, 870, 2240 }, { 500, 1900, 2500 } };
+    const double midi[] { 57, 59, 60, 62, 60, 59, 57, 55 };
+    const int nNotes = 8;
+    const double total = 0.2 + nNotes * (noteSec + gapSec) + 0.5;
+    std::vector<float> out ((size_t) (total * fs), 0.0f);
+    Rng rng (13);
+    for (int k = 0; k < nNotes; ++k)
+    {
+        Reson r[4];
+        for (int j = 0; j < 3; ++j) r[j].set (V[k % 4][j], 80 + 40 * j, fs);
+        r[3].set (3500, 250, fs);
+        vs::Biquad ringF; ringF.setPeak (fs, 2800.0, 12.0, k == 4 ? (float) ringDb : 0.0f);
+        const int s0 = (int) ((0.2 + k * (noteSec + gapSec)) * fs), len = (int) (noteSec * fs);
+        double phase = 0, vib = 0, lp = 0;
+        for (int i = 0; i < len; ++i)
+        {
+            const double t = i / fs;
+            vib += 2.0 * kPi * 5.6 / fs;
+            const double f0 = 440.0 * std::pow (2.0, (midi[k] - 69.0) / 12.0 + vibCents * std::clamp ((t - 0.15) / 0.3, 0.0, 1.0) * std::sin (vib) / 1200.0);
+            phase += f0 / fs; if (phase >= 1.0) phase -= 1.0;
+            const double op = 0.6;
+            const double g = phase < op ? 0.5 * (1.0 - std::cos (kPi * phase / op)) : std::max (0.0, std::cos (kPi * (phase - op) / (2.0 * (1.0 - op))));
+            const double src = (g - lp) * 8.0 + 0.02 * rng.gauss(); lp = g;
+            double y = r[0].proc (src) + 0.6 * r[1].proc (src) + 0.35 * r[2].proc (src) + 0.2 * r[3].proc (src);
+            const double env = std::min ({ 1.0, t / 0.03, (noteSec - t) / (gapSec > 0 ? 0.08 : 0.03) });
+            out[(size_t) (s0 + i)] += ringF.process ((float) (0.25 * std::max (0.0, env) * y), 0);
+        }
+    }
+    return out;
+}
+
+// 1/3-octave band levels (dB) per 20 ms frame
+std::vector<std::vector<float>> thirdOctaves (const std::vector<float>& x, double fs, const std::vector<double>& centers)
+{
+    const int hop = (int) (0.02 * fs), frames = (int) x.size() / hop;
+    std::vector<std::vector<float>> lv (centers.size(), std::vector<float> ((size_t) frames));
+    for (size_t b = 0; b < centers.size(); ++b)
+    {
+        vs::Biquad h1, h2, l1, l2;
+        h1.setHighPass (fs, centers[b] / std::pow (2.0, 1.0 / 6.0), 0.7); h2 = h1;
+        l1.setLowPass (fs, centers[b] * std::pow (2.0, 1.0 / 6.0), 0.7); l2 = l1;
+        double e = 0; int k = 0, f = 0;
+        for (int i = 0; i < frames * hop; ++i)
+        {
+            const float s = l2.process (l1.process (h2.process (h1.process (x[(size_t) i], 0), 0), 0), 0);
+            e += (double) s * s;
+            if (++k == hop) { lv[b][(size_t) f++] = (float) (10.0 * std::log10 (e / hop + 1e-20)); e = 0; k = 0; }
+        }
+    }
+    return lv;
+}
+
+// --diag-res [freq]: the Resonance detector's view of vowelLine (fs, 12) at one frequency: per frame, the narrow
+// (+-1/12 oct) and 1-octave power averages and their difference (raw), every 4th frame.
+void diagnoseResonance (double freq)
+{
+    const double fs = 48000.0;
+    const auto x = vowelLine (fs, 12.0);
+    const int N = 2048, hop = 512, nb = N / 2 + 1;
+    vs::Fft fft; fft.prepare (N);
+    std::vector<float> fr ((size_t) N); std::vector<std::complex<float>> X ((size_t) nb);
+    std::vector<double> pre ((size_t) nb + 1);
+    const int k = (int) std::lround (freq / (fs / N));
+    auto win = [&] (double f) { return (int) std::lround (k * f); };
+    const int lo3 = std::min (k - 1, win (std::pow (2.0, -1.0 / 12))), hi3 = std::max (k + 1, win (std::pow (2.0, 1.0 / 12)));
+    const int lo4 = win (std::pow (2.0, -0.5)), hi4 = win (std::pow (2.0, 0.5));
+    for (size_t s = 0; s + (size_t) N < x.size(); s += (size_t) hop)
+    {
+        for (int i = 0; i < N; ++i) fr[(size_t) i] = x[s + (size_t) i] * (float) std::sqrt (0.5 - 0.5 * std::cos (2 * kPi * i / N));
+        fft.forwardReal (fr.data(), X.data());
+        pre[0] = 0; for (int j = 0; j < nb; ++j) pre[(size_t) j + 1] = pre[(size_t) j] + std::norm (X[(size_t) j]);
+        auto avg = [&] (int lo, int hi) { return 10.0 * std::log10 ((pre[(size_t) hi + 1] - pre[(size_t) lo]) / (hi - lo + 1) + 1e-20); };
+        const double s1 = avg (lo3, hi3), s2 = avg (lo4, hi4);
+        if ((s / hop) % 4 == 0) std::printf ("%6.2f s  narrow %6.1f  octave %6.1f  raw %+5.1f\n", (s + N / 2) / fs, s1, s2, s1 - s2);
+    }
+}
+
+// De-room: a sung line in a room (the plugin's own room reverb, 0.7 s, 6 dB below the voice). It must take the
+// room off between notes, and not warble: its gain may not flutter from one moment to the next on a held note.
+void testDeroom()
+{
+    std::printf ("\n-- de-room: takes the room off, without warble --\n");
+    const double fs = 48000.0;
+    auto dry = vowelLine (fs, 0.0, 30.0, 1.0, 0.5);      // held notes with vibrato, gaps between them
+    std::vector<float> wl = dry, wr = dry, inL = dry, inR = dry;
+    vs::FdnReverb room; room.prepare (fs); room.setVoicing (0.45f, 0.3);
+    room.setParams (0.3f, 0.7f, 5.0f, 6000.0f, 150.0f, 1.0f, true, 0.0f);
+    room.process (wl.data(), wr.data(), (int) wl.size());
+    std::vector<float> in (dry.size());
+    for (size_t i = 0; i < dry.size(); ++i) in[i] = dry[i] + 0.5f * (wl[i] - dry[i]);
+    auto runWith = [&] (float amt)
+    {
+        Rig r (fs, false, [&] (VocalStudioAudioProcessor& p) { neutral (p); set (p, IDs::deroom, amt); });
+        const int L = r.p->getLatencySamples();
+        auto y = r.run (in, 512, L);
+        return std::vector<float> (y.begin() + L, y.begin() + L + (long) in.size());
+    };
+    const std::vector<double> centers { 630, 800, 1000, 1250, 1600, 2000, 2500, 3150, 4000, 5000 };
+    const auto off = runWith (0);
+    const auto lOff = thirdOctaves (off, fs, centers);
+    juce::String rep = "## De-room\n\nA sung line with steady notes and gaps, in the plugin's own room reverb (0.7 s, 6 dB below the voice). "
+                       "Room tail = level 0.1-0.4 s after each note, down vs De-room 0. Warble = how much the gain flutters on a held note "
+                       "(mean over 1/3-octave bands 630 Hz-5 kHz of the standard deviation, over 20 ms steps, of the output against De-room 0).\n\n"
+                       "| De-room | Room tail down | Held notes | Warble |\n|---|---|---|---|\n";
+    for (float amt : { 30.0f, 60.0f, 100.0f })
+    {
+        const auto on = runWith (amt);
+        const auto lOn = thirdOctaves (on, fs, centers);
+        double tail = 0, held = 0, warble = 0; int nt = 0, nw = 0;
+        for (int k = 0; k < 8; ++k)
+        {
+            const double t0 = 0.2 + k * 1.5, t1 = t0 + 1.0;
+            tail += db (rms (off, (size_t) ((t1 + 0.1) * fs), (size_t) ((t1 + 0.4) * fs))) - db (rms (on, (size_t) ((t1 + 0.1) * fs), (size_t) ((t1 + 0.4) * fs)));
+            held += db (rms (off, (size_t) ((t0 + 0.3) * fs), (size_t) ((t1 - 0.1) * fs))) - db (rms (on, (size_t) ((t0 + 0.3) * fs), (size_t) ((t1 - 0.1) * fs)));
+            ++nt;
+            for (size_t b = 0; b < centers.size(); ++b)
+            {
+                std::vector<double> d;
+                for (int f = (int) ((t0 + 0.3) / 0.02); f < (int) ((t1 - 0.1) / 0.02); ++f) d.push_back (lOn[b][(size_t) f] - lOff[b][(size_t) f]);
+                double m = 0; for (double v : d) m += v; m /= (double) d.size();
+                double s = 0; for (double v : d) s += (v - m) * (v - m);
+                warble += std::sqrt (s / (double) d.size()); ++nw;
+            }
+        }
+        tail /= nt; held /= nt; warble /= nw;
+        note ("De-room " + juce::String ((int) amt) + " %: room tail " + juce::String (tail, 1) + " dB down, held notes " + juce::String (held, 1)
+              + " dB down, warble " + juce::String (warble, 2) + " dB");
+        check (tail > amt * 0.06, "De-room " + juce::String ((int) amt) + " %: the room tail between notes is turned down (more than " + juce::String (amt * 0.06, 1) + " dB)");
+        check (warble < 0.45, "De-room " + juce::String ((int) amt) + " %: no warble on held notes (gain flutter under 0.45 dB; 1.3.8 at 100 %: 0.84)");
+        check (held < 2.5, "De-room " + juce::String ((int) amt) + " %: held notes keep their level (within 2.5 dB)");
+        rep << "| " << (int) amt << " % | " << juce::String (tail, 1) << " dB | " << juce::String (held, 1) << " dB | " << juce::String (warble, 2) << " dB |\n";
+    }
+    report << rep << "\n";
+}
+
+// Resonance: a sung line with changing vowels must come through untouched (no mud, at any setting); one note that
+// rings (a narrow +12 dB peak at 2.8 kHz) is tamed there.
+void testResonance()
+{
+    std::printf ("\n-- resonance: tames a ringing peak, leaves the vowels alone --\n");
+    const double fs = 48000.0;
+    const auto clean = vowelLine (fs), ringing = vowelLine (fs, 12.0);
+    auto runWith = [&] (const std::vector<float>& in, float amt)
+    {
+        Rig r (fs, false, [&] (VocalStudioAudioProcessor& p) { neutral (p); set (p, IDs::resonance, amt); });
+        const int L = r.p->getLatencySamples();
+        auto y = r.run (in, 512, L);
+        return std::vector<float> (y.begin() + L, y.begin() + L + (long) in.size());
+    };
+    const std::vector<double> centers { 250, 315, 400, 500, 630, 800, 1000, 1250, 1600, 2000, 2500, 3150, 4000, 5000, 6300 };
+    const auto cOff = runWith (clean, 0), rOff = runWith (ringing, 0);
+    const auto bcOff = thirdOctaves (cOff, fs, centers);
+    juce::String rep = "## Resonance\n\nA sung line whose vowel changes every note (no resonance), and the same line with one note ringing "
+                       "(a narrow +12 dB peak at 2.8 kHz). Voice change = largest 1/3-octave band change, averaged over the line.\n\n"
+                       "| Resonance | Overall level, clean line | Largest band change, clean line | Ringing peak down |\n|---|---|---|---|\n";
+    const double n3a = 0.2 + 4 * 0.6 + 0.1, n3b = n3a + 0.4;
+    for (float amt : { 40.0f, 100.0f })
+    {
+        const auto cOn = runWith (clean, amt), rOn = runWith (ringing, amt);
+        const auto bcOn = thirdOctaves (cOn, fs, centers);
+        const double lvl = db (rms (cOn, (size_t) (0.3 * fs), (size_t) (5.0 * fs))) - db (rms (cOff, (size_t) (0.3 * fs), (size_t) (5.0 * fs)));
+        double worst = 0;
+        for (size_t b = 0; b < centers.size(); ++b)
+        {
+            double eOn = 0, eOff = 0;
+            for (int f = 15; f < 250; ++f) { eOn += std::pow (10.0, bcOn[b][(size_t) f] / 10.0); eOff += std::pow (10.0, bcOff[b][(size_t) f] / 10.0); }
+            worst = std::max (worst, std::abs (10.0 * std::log10 (eOn / eOff)));
+        }
+        auto band = [&] (const std::vector<float>& x)
+        {
+            vs::Biquad p; p.setPeak (fs, 2800.0, 12.0, 0.0f);
+            vs::Biquad a, b; a.setHighPass (fs, 2600, 0.7); b.setLowPass (fs, 3000, 0.7);
+            double e = 0; size_t n = 0;
+            for (size_t i = 0; i < x.size(); ++i) { const float s = b.process (a.process (x[i], 0), 0); if (i > n3a * fs && i < n3b * fs) { e += s * s; ++n; } }
+            return db (std::sqrt (e / (double) n));
+        };
+        const double ring = band (rOff) - band (rOn);
+        note ("Resonance " + juce::String ((int) amt) + " %: clean line overall " + juce::String (lvl, 2) + " dB, largest band change "
+              + juce::String (worst, 2) + " dB; ringing peak " + juce::String (ring, 1) + " dB down");
+        const double maxBand = amt < 50 ? 1.5 : 2.0;     // 1.3.8: 2.5 / 4.2 dB, and 2.1 / 3.4 dB off overall
+        check (std::abs (lvl) < 0.3 && worst < maxBand, "Resonance " + juce::String ((int) amt) + " %: a voice with changing vowels keeps its level (< 0.3 dB) and its tone (every band < " + juce::String (maxBand, 1) + " dB)");
+        check (ring > (amt < 50 ? 1.5 : 2.5), "Resonance " + juce::String ((int) amt) + " %: a ringing peak is turned down (more than " + juce::String (amt < 50 ? 1.5 : 2.5, 1) + " dB)");
+        rep << "| " << (int) amt << " % | " << juce::String (lvl, 2) << " dB | " << juce::String (worst, 2) << " dB | " << juce::String (ring, 1) << " dB |\n";
+    }
+    report << rep << "\n";
+}
+
 void testDenoise()
 {
     std::printf ("\n-- denoise (speech from Windows text-to-speech + pink noise) --\n");
@@ -873,7 +1483,7 @@ void testAudioThread()
     for (bool track : { false, true })
         for (int preset : { 0, 1, 3 })
         {
-            Rig r (fs, track, [preset] (VocalStudioAudioProcessor& p) { p.setCurrentProgram (preset); set (p, IDs::doubler, 30); set (p, IDs::dlyOn, 1); });
+            Rig r (fs, track, [preset] (VocalStudioAudioProcessor& p) { p.loadFactoryPreset (preset); set (p, IDs::doubler, 30); set (p, IDs::dlyOn, 1); });
             auto v = voice (fs, { { 0.1, 2.0, 57.3 }, { 2.3, 2.0, 62.6 } }, 5.0, 25, 2.0);
             auto nz = noise (fs, 5.0, 0.01, 77);
             for (size_t i = 0; i < v.size(); ++i) v[i] += nz[i];
@@ -1871,6 +2481,100 @@ void testNaturalCorrection()
               "`--diag-defaults` have the full measurements.\n\n| Phrase | 1.3.1 | 1.3.0 |\n|---|---|---|\n" << rows << "\n";
 }
 
+// Which note a sung note is corrected to: the nearest one the Key, Scale and note switches allow. Worked out
+// here independently of the corrector (the test writes its scales out again).
+namespace pitchtargets
+{
+    inline int allowedPitchClasses (int key, int scaleMask, int notesOff)
+    {
+        int m = 0;
+        for (int i = 0; i < 12; ++i) if ((scaleMask >> i) & 1) m |= 1 << ((i + key) % 12);
+        m &= ~notesOff & 0xfff;
+        return m == 0 ? 0xfff : m;              // no note allowed at all = every note (the plugin's rule)
+    }
+    inline int nearestAllowedNote (double sung, int allowed)
+    {
+        int best = -1; double bd = 1e9;
+        for (int n = (int) std::floor (sung) - 8; n <= (int) std::ceil (sung) + 8; ++n)
+            if (n >= 0 && ((allowed >> (n % 12)) & 1) != 0 && std::abs (sung - n) < bd) { bd = std::abs (sung - n); best = n; }
+        return best;
+    }
+    inline juce::String noteName (int midi) { return juce::String (vs::Scales::noteName (midi)) + juce::String (midi / 12 - 1); }
+    inline int maskOf (std::initializer_list<int> intervals) { int m = 0; for (int i : intervals) m |= 1 << i; return m; }
+}
+
+// Key, Scale and the 12 note switches pick the target note: through the whole plugin, Strength 100 %,
+// Tolerance 0, at 44.1 / 48 / 96 kHz, in Mix and Track mode.
+void testPitchTargets()
+{
+    using namespace pitchtargets;
+    std::printf ("\n-- pitch correction: Key, Scale and the note switches pick the target note --\n");
+    const int chromatic = 0xfff, major = maskOf ({ 0, 2, 4, 5, 7, 9, 11 }), minor = maskOf ({ 0, 2, 3, 5, 7, 8, 10 });
+    struct Case { const char* name; int key, scale, scaleMask, notesOff; };    // notesOff: switched-off pitch classes, bit 0 = C
+    const Case cases[] {
+        { "Chromatic", 0, 0, chromatic, 0 },
+        { "C Major", 0, 1, major, 0 },
+        { "E Minor", 4, 2, minor, 0 },
+        { "C Major, Note E off", 0, 1, major, 1 << 4 },
+        { "Chromatic, Notes F# and B off", 0, 0, chromatic, (1 << 6) | (1 << 11) },
+        { "C Major, every note switch off", 0, 1, major, 0xfff },
+    };
+    struct Run { int c; double fs; bool track; };
+    const Run runs[] {
+        { 0, 48000, false }, { 0, 44100, false }, { 0, 96000, false }, { 0, 48000, true }, { 0, 96000, true },
+        { 1, 48000, false }, { 1, 44100, false }, { 1, 96000, false }, { 1, 48000, true },
+        { 2, 48000, false }, { 2, 48000, true },
+        { 3, 48000, false }, { 4, 48000, false }, { 5, 48000, false } };
+    juce::String rows;
+    for (const auto& rn : runs)
+    {
+        const Case& c = cases[rn.c];
+        const double fs = rn.fs;
+        // twelve notes G3..F#4, each sung 30 cents sharp or flat (alternately), 15-cent vibrato, 0.2 s apart
+        const double noteSec = 1.4, step = 1.6, first = 0.2;
+        std::vector<Note> notes; std::vector<double> sung;
+        for (int i = 0; i < 12; ++i)
+        {
+            sung.push_back (55 + i + (i % 2 == 0 ? 0.30 : -0.30));
+            notes.push_back ({ first + i * step, noteSec, sung.back() });
+        }
+        const auto v = voice (fs, notes, first + 12 * step + 0.3, 15.0, 0.25);
+        Rig r (fs, rn.track, [&c] (VocalStudioAudioProcessor& p)
+        {
+            neutral (p);
+            set (p, IDs::pitchOn, 1); set (p, IDs::pitchStrength, 100); set (p, IDs::pitchSpeed, 50); set (p, IDs::pitchTolerance, 0);
+            set (p, IDs::key, (float) c.key); set (p, IDs::scale, (float) c.scale);
+            for (int pc = 0; pc < 12; ++pc) set (p, IDs::note (pc), ((c.notesOff >> pc) & 1) != 0 ? 0.0f : 1.0f);
+        });
+        const int L = r.p->getLatencySamples();
+        const auto y = r.run (v, 512, L);
+        const std::vector<float> out (y.begin() + L, y.begin() + L + (long) v.size());
+        std::vector<double> tm;
+        const auto tr = yinTrack (out, fs, 0.01, tm);
+        const int allowed = allowedPitchClasses (c.key, c.scaleMask, c.notesOff);
+        double worst = 0; juce::String moved;
+        for (int i = 0; i < 12; ++i)
+        {
+            const int want = nearestAllowedNote (sung[(size_t) i], allowed);
+            const double t0 = notes[(size_t) i].startSec;
+            const double e = meanCents (tr, tm, t0 + 0.7, t0 + 1.25, want);
+            worst = std::max (worst, std::abs (e));
+            if (want != 55 + i)
+                moved << (moved.isEmpty() ? "" : ", ") << noteName (55 + i) << (i % 2 == 0 ? " +30 c" : " -30 c") << " -> " << noteName (want);
+        }
+        const juce::String where = juce::String (rn.track ? "Track" : "Mix") + " @ " + juce::String (fs / 1000.0, 1) + " kHz";
+        note (juce::String (c.name) + ", " + where + ": worst " + juce::String (worst, 1) + " c" + (moved.isEmpty() ? juce::String() : "; " + moved));
+        check (worst < 6.0, juce::String (c.name) + " (" + where + "): every note within 6 cents of the nearest allowed note");
+        rows << "| " << c.name << " | " << where << " | " << juce::String (worst, 1) << " c | " << (moved.isEmpty() ? juce::String ("-") : moved) << " |\n";
+    }
+    report << "## Pitch correction: Key, Scale and note switches\n\n"
+              "Twelve synthetic sung notes (G3 to F#4, each 30 cents sharp or flat, 15-cent vibrato) through the whole plugin, "
+              "Strength 100 %, Tolerance 0. Each note must end up on the nearest note the Key, Scale and note switches allow, "
+              "worked out in the test independently of the corrector. Error = the corrected pitch's mean against that note, "
+              "0.7 to 1.25 s into the note. With every note switched off, the plugin corrects to every note.\n\n"
+              "| Key / Scale / switches | Mode | Worst error | Sent to another note |\n|---|---|---|---|\n" << rows << "\n";
+}
+
 void diagnosePsola()
 {
     const double fs = 48000.0;
@@ -2159,11 +2863,159 @@ void testDelaySync()
     }
 }
 
+// 1.3.11: a Mode / pitch change's deferred reconfigure (the plugin's message thread; on Linux its own thread) and the
+// host's prepareToPlay (another thread) must never run configure() at the same time. In 1.3.10 they could, and
+// pluginval's parameter fuzzing on Linux corrupted the heap. Here both threads hammer it, then the plugin must still
+// report its latency right and play clean audio.
+void testPrepareRace()
+{
+    Rig r (48000.0);
+    auto& p = *r.p;
+    std::atomic<bool> stop { false };
+    std::thread msg ([&]
+    {
+        for (int k = 0; ! stop.load(); ++k)
+        {
+            set (p, IDs::mode, (float) (k & 1));
+            set (p, IDs::pitchOn, (float) ((k >> 1) & 1));
+            p.reconfigureNow();
+        }
+    });
+    const double rates[] = { 44100.0, 96000.0, 48000.0 };
+    for (int k = 0; k < 45; ++k)
+    {
+        p.setRateAndBufferSizeDetails (rates[k % 3], 512);
+        p.prepareToPlay (rates[k % 3], 512);
+    }
+    stop = true;
+    msg.join();
+    // settle in Mix mode at 48 kHz and check that everything still fits
+    set (p, IDs::mode, 0.0f);
+    p.reconfigureNow();
+    p.setRateAndBufferSizeDetails (48000.0, 512);
+    p.prepareToPlay (48000.0, 512);
+    r.fs = 48000.0;
+    auto x = voice (48000.0, { { 0.1, 0.8, 57.0 } }, 1.0);
+    auto y = r.run (x, 512, 24000);
+    bool finite = true; double pk = 0;
+    for (float v : y) { finite = finite && std::isfinite (v); pk = std::max (pk, (double) std::abs (v)); }
+    check (finite && pk > 0.01 && p.getLatencySamples() == p.chainLatency(),
+           "prepareToPlay and a Mode change at the same time on two threads: no crash, the plugin still plays");
+}
+
+// 1.3.3: an ON switch per section. Off = exactly the section's knobs at zero (same smoothing, sound and latency), no
+// click when switched while singing, presets switch every section back on, and a project saved before 1.3.3 (no
+// switches in it) opens with every section on.
+void testSectionSwitches()
+{
+    std::printf ("\n-- section ON switches --\n");
+    const double fs = 48000.0;
+    auto v = voice (fs, { { 0.1, 1.4, 60 }, { 1.6, 1.2, 64 } }, 3.0, 25, 2.0);
+    auto nz = noise (fs, 3.0, 0.01, 5);
+    for (size_t i = 0; i < v.size(); ++i) v[i] += nz[i];
+    // every section doing something: the defaults plus De-room, Breath, Consonant, an EQ curve, the delay and the doubler
+    auto busy = [] (VocalStudioAudioProcessor& p)
+    {
+        set (p, IDs::deroom, 30); set (p, IDs::breath, 20); set (p, IDs::consonant, 30); set (p, IDs::doubler, 30);
+        set (p, IDs::dlyOn, 1); set (p, IDs::eq (2), 4); set (p, IDs::eq (6), -3);
+    };
+    struct Sec { const char* id; const char* name; std::vector<std::pair<const char*, float>> zero; };
+    const std::vector<Sec> secs {
+        { IDs::cleanOn, "CLEAN", { { IDs::denoise, 0.0f }, { IDs::deroom, 0.0f }, { IDs::deplosive, 0.0f }, { IDs::rumble, 20.0f } } },
+        { IDs::toneOn, "TONE", { { IDs::resonance, 0.0f }, { IDs::smooth, 0.0f }, { IDs::deess, 0.0f }, { IDs::consonant, 0.0f }, { IDs::breath, 0.0f }, { IDs::air, 0.0f } } },
+        { IDs::eqOn, "TONE EQ", { { IDs::eqAmount, 0.0f } } },
+        { IDs::dynOn, "DYNAMICS", { { IDs::rider, 0.0f }, { IDs::comp, 0.0f } } },
+        { IDs::spaceOn, "SPACE", { { IDs::revType, 0.0f }, { IDs::dlyOn, 0.0f }, { IDs::doubler, 0.0f } } } };
+
+    for (bool track : { true, false })
+        for (auto& s : secs)
+        {
+            if (! track && juce::String (s.id) != IDs::cleanOn) continue;   // Mix mode (neural denoiser): CLEAN is what differs
+            Rig on (fs, track, busy);
+            Rig off (fs, track, [&] (VocalStudioAudioProcessor& p) { busy (p); set (p, s.id, 0); });
+            Rig zero (fs, track, [&] (VocalStudioAudioProcessor& p) { busy (p); for (auto [id, val] : s.zero) set (p, id, val); });
+            std::vector<float> rOn, rOff, rZero;
+            auto yOn = on.run (v, 512, 0, &rOn), yOff = off.run (v, 512, 0, &rOff), yZero = zero.run (v, 512, 0, &rZero);
+            double same = 0, change = 0, sig = 0;
+            for (size_t i = 0; i < v.size(); ++i)
+            {
+                same = std::max (same, (double) std::max (std::abs (yOff[i] - yZero[i]), std::abs (rOff[i] - rZero[i])));
+                change += (double) (yOn[i] - yOff[i]) * (yOn[i] - yOff[i]);
+                sig += (double) yOn[i] * yOn[i];
+            }
+            const juce::String m = track ? " (Track)" : " (Mix)";
+            note (juce::String (s.name) + m + ": off vs on " + juce::String (10 * std::log10 (change / sig + 1e-30), 1)
+                  + " dB; off vs its knobs at zero: largest difference " + juce::String (same, 9) + "; latency "
+                  + juce::String (off.p->getLatencySamples()) + " (on " + juce::String (on.p->getLatencySamples()) + ")");
+            check (same == 0.0 && change > 1.0e-6 * sig && off.p->getLatencySamples() == on.p->getLatencySamples(),
+                   juce::String (s.name) + m + " off sounds exactly like its knobs at zero, at the same latency");
+        }
+
+    // switched off at 1 s and on at 2 s while singing: no click (the click scan's detector)
+    auto spikes = [fs] (const std::vector<float>& y)
+    {
+        const size_t W = (size_t) (0.01 * fs);
+        std::vector<double> d3 (y.size(), 0.0), pre (y.size() + 1, 0.0);
+        for (size_t i = 0; i + 3 < y.size(); ++i) d3[i] = std::abs (y[i + 3] - 3.0 * y[i + 2] + 3.0 * y[i + 1] - y[i]);
+        for (size_t i = 0; i < y.size(); ++i) pre[i + 1] = pre[i] + d3[i];
+        double worst = 0;
+        for (size_t i = (size_t) (0.5 * fs); i + 3 < y.size() - 4800; ++i)
+            worst = std::max (worst, d3[i] / ((pre[i + W] - pre[i - W]) / (double) (2 * W) + 1e-9));
+        return worst;
+    };
+    auto sung = voice (fs, { { 0.0, 3.0, 60 } }, 3.0, 20, 2.0);
+    int clicks = 0; double worstRatio = 0; juce::String worstName = "-";
+    for (auto& s : secs)
+    {
+        Rig base (fs, true, busy);
+        const double b0 = spikes (base.run (sung));
+        Rig r (fs, true, busy);
+        auto y = r.run (sung, 512, 0, nullptr, [&] (int64_t at)
+        {
+            if (at == (int64_t) (1.0 * fs) / 512 * 512) set (*r.p, s.id, 0);
+            if (at == (int64_t) (2.0 * fs) / 512 * 512) set (*r.p, s.id, 1);
+        });
+        const double ratio = spikes (y) / std::max (b0, 1e-9);
+        if (ratio > worstRatio) { worstRatio = ratio; worstName = s.name; }
+        if (ratio > 3.0) { ++clicks; note ("possible click: " + juce::String (s.name) + " (x" + juce::String (ratio, 1) + ")"); }
+    }
+    note ("switched off and on while singing: worst " + worstName + " x" + juce::String (worstRatio, 2) + " of its baseline");
+    check (clicks == 0, "no click when a section is switched off and on while singing");
+
+    const char* ids[] = { IDs::cleanOn, IDs::toneOn, IDs::eqOn, IDs::dynOn, IDs::spaceOn };
+    auto offCount = [&ids] (VocalStudioAudioProcessor& p) { int n = 0; for (auto* id : ids) n += p.apvts.getRawParameterValue (id)->load() < 0.5f ? 1 : 0; return n; };
+    {
+        // a project from before 1.3.3: the same state without the switches (and without the exact positions)
+        VocalStudioAudioProcessor a;
+        juce::MemoryBlock st; a.getStateInformation (st);
+        auto tree = juce::ValueTree::fromXml (*juce::AudioProcessor::getXmlFromBinary (st.getData(), (int) st.getSize()));
+        for (auto* id : ids) tree.removeChild (tree.getChildWithProperty ("id", juce::String (id)), nullptr);
+        for (auto c : tree) c.removeProperty ("norm", nullptr);
+        juce::MemoryBlock old; juce::AudioProcessor::copyXmlToBinary (*tree.createXml(), old);
+        VocalStudioAudioProcessor b;
+        for (auto* id : ids) set (b, id, 0);
+        b.setStateInformation (old.getData(), (int) old.getSize());
+        check (offCount (b) == 0, "a project from before 1.3.3 opens with every section on (in a copy that had them all off)");
+
+        VocalStudioAudioProcessor c;
+        set (c, IDs::eqOn, 0); set (c, IDs::spaceOn, 0);
+        juce::MemoryBlock st2; c.getStateInformation (st2);
+        VocalStudioAudioProcessor d;
+        d.setStateInformation (st2.getData(), (int) st2.getSize());
+        check (offCount (d) == 2 && d.apvts.getRawParameterValue (IDs::eqOn)->load() < 0.5f && d.apvts.getRawParameterValue (IDs::spaceOn)->load() < 0.5f,
+               "sections switched off stay off when the project reopens");
+
+        for (auto* id : ids) set (d, id, 0);
+        d.loadFactoryPreset (1);
+        check (offCount (d) == 0, "picking a preset switches every section back on");
+    }
+}
+
 void testStateAndModes()
 {
     std::printf ("\n-- state recall, presets, mode switch --\n");
     VocalStudioAudioProcessor a;
-    a.setCurrentProgram (3);
+    a.loadFactoryPreset (3);
     set (a, IDs::eq (4), -3.3f);
     set (a, IDs::note (6), 0);
     juce::MemoryBlock mb;
@@ -2176,6 +3028,86 @@ void testStateAndModes()
             same &= std::abs (rp->getValue() - b.apvts.getParameter (rp->getParameterID())->getValue()) < 1e-6f;
     check (same, "every parameter restored exactly from saved state");
     check (b.getCurrentProgram() == 3, "preset number restored");
+    {
+        // a host re-sending the current program after loading a project must not reset the knobs moved since
+        b.setCurrentProgram (3);
+        check (std::abs (b.apvts.getRawParameterValue (IDs::eq (4))->load() + 3.3f) < 0.01f,
+               "a host re-sending the current preset number leaves the knobs as they are");
+    }
+    {
+        // your own presets (1.3.5): save, load back exactly, remembered by a project, delete
+        const auto dir = juce::File::getSpecialLocation (juce::File::tempDirectory).getChildFile ("ovs-preset-test");
+        dir.deleteRecursively();
+        dir.createDirectory();
+        VocalStudioAudioProcessor::setUserPresetFolderOverride (dir);
+        {
+            VocalStudioAudioProcessor p;
+            auto get = [&p] (const juce::String& id) { return p.apvts.getRawParameterValue (id)->load(); };
+            bool ok = true;
+            for (int i = 0; i < p.getNumPrograms(); ++i)
+            {
+                p.loadFactoryPreset (i);
+                ok &= ! p.isPresetModified() && p.getCurrentPresetName() == p.getProgramName (i) && ! p.isCurrentPresetUser();
+            }
+            check (ok, "every factory preset (" + juce::String (p.getNumPrograms()) + ") loads and reads as not edited");
+            p.loadFactoryPreset (1);
+            set (p, IDs::comp, 72.0f);
+            set (p, IDs::eq (3), 2.5f);
+            set (p, IDs::dynOn, 0);
+            check (p.isPresetModified(), "moving a knob marks the preset edited");
+            set (p, IDs::compare, 1);
+            check (p.saveUserPreset ("My Test") && p.getUserPresetNames().contains ("My Test"), "a preset of your own saves");
+            p.loadFactoryPreset (0);
+            check (p.loadUserPreset ("My Test") && std::abs (get (IDs::comp) - 72.0f) < 0.01f && std::abs (get (IDs::eq (3)) - 2.5f) < 0.01f
+                       && get (IDs::dynOn) < 0.5f && ! p.isPresetModified() && p.getCurrentPresetName() == "My Test",
+                   "and loads back exactly (knobs, EQ bands, section switches)");
+            // the family rule (1.3.6): presets never set Compare, Input, Output, Key, Scale or the note switches
+            set (p, IDs::compare, 0); set (p, IDs::inGain, 4.0f); set (p, IDs::outGain, -3.0f);
+            set (p, IDs::key, 9); set (p, IDs::scale, 2); set (p, IDs::note (1), 1); set (p, IDs::note (6), 0);
+            auto setupKept = [&] { return get (IDs::compare) < 0.5f && std::abs (get (IDs::inGain) - 4.0f) < 0.01f && std::abs (get (IDs::outGain) + 3.0f) < 0.01f
+                                          && (int) get (IDs::key) == 9 && (int) get (IDs::scale) == 2 && get (IDs::note (1)) > 0.5f && get (IDs::note (6)) < 0.5f; };
+            p.loadUserPreset ("My Test");
+            const bool keptByOwn = setupKept();
+            p.loadFactoryPreset (2);
+            const bool keptByFactory = setupKept();
+            check (keptByOwn && keptByFactory, "presets (factory and your own) leave Compare, Input, Output, Key, Scale and the note switches alone");
+            set (p, IDs::key, 4); set (p, IDs::outGain, 1.0f);
+            check (! p.isPresetModified(), "moving Input, Output, Key or a note switch doesn't mark the preset edited");
+            p.loadUserPreset ("My Test");
+            juce::MemoryBlock st;
+            p.getStateInformation (st);
+            VocalStudioAudioProcessor q;
+            q.setStateInformation (st.getData(), (int) st.getSize());
+            check (q.getCurrentPresetName() == "My Test" && q.isCurrentPresetUser() && ! q.isPresetModified(), "a project remembers which preset it uses");
+            check (p.deleteUserPreset ("My Test") && ! p.getUserPresetNames().contains ("My Test"), "a preset of your own deletes");
+        }
+        VocalStudioAudioProcessor::setUserPresetFolderOverride (juce::File());
+        dir.deleteRecursively();
+    }
+    {
+        // pluginval's state test: every control at a random position (switches first left between their steps,
+        // 0.70 = ON), saved, moved to other random positions (0.95: the same ON), restored - back exactly as saved
+        VocalStudioAudioProcessor c;
+        std::vector<juce::RangedAudioParameter*> ps;
+        for (auto* prm : c.getParameters())
+            if (auto* rp = dynamic_cast<juce::RangedAudioParameter*> (prm)) ps.push_back (rp);
+        juce::Random rnd (7);
+        int wrong = 0, switches = 0;
+        for (auto* rp : ps) switches += rp->getNumSteps() == 2 ? 1 : 0;
+        for (int round = 0; round < 4; ++round)
+        {
+            std::vector<float> want;
+            for (auto* rp : ps) { rp->setValueNotifyingHost (round == 0 && rp->getNumSteps() == 2 ? 0.7f : rnd.nextFloat()); want.push_back (rp->getValue()); }
+            juce::MemoryBlock st; c.getStateInformation (st);
+            for (auto* rp : ps) rp->setValueNotifyingHost (round == 0 && rp->getNumSteps() == 2 ? 0.95f : rnd.nextFloat());
+            c.setStateInformation (st.getData(), (int) st.getSize());
+            for (size_t i = 0; i < ps.size(); ++i)
+                if (std::abs (ps[i]->getValue() - want[i]) > 1.0e-4f && ++wrong <= 6)
+                    note ("not restored: " + ps[i]->getName (40) + " = " + juce::String (ps[i]->getValue(), 4) + " instead of " + juce::String (want[i], 4));
+        }
+        check (wrong == 0, "pluginval's state test: random positions and switches left between steps (" + juce::String (switches)
+                           + " switches) come back exactly, 4 rounds");
+    }
 
     Rig r (48000.0);
     const int mixL = r.p->getLatencySamples();
@@ -2210,20 +3142,59 @@ void testCpu()
         return pct;
     };
     const double full = measure ("Mix mode, defaults (Natural Polish)", false, {});
-    measure ("Mix mode, Pop Lead (delay on)", false, [] (VocalStudioAudioProcessor& p) { p.setCurrentProgram (1); });
+    measure ("Mix mode, Pop Lead (delay on)", false, [] (VocalStudioAudioProcessor& p) { p.loadFactoryPreset (1); });
     measure ("Track mode, defaults", true, {});
     measure ("Neutral (everything off)", false, neutral);
     check (full < 50.0, "whole plugin under 50 % of one core in Mix mode");
-    report << "\nThe neural denoiser's own thread adds about 5 % of a core in Mix mode (DfnCheck).\n\n";
+    report << "\nThe neural denoiser runs on the audio thread (included above).\n\n";
+}
+
+// Where the time goes: each stage of the chain in % of one core (48 kHz, real-time mode, sung voice with a little
+// noise), best of 3 runs per setting. For comparing builds (instruction sets) and finding what to speed up.
+void diagnoseProfile()
+{
+    const double fs = 48000.0, T = 8.0;
+    auto v = voice (fs, { { 0.1, 3.5, 57 }, { 4.0, 3.5, 62 } }, T, 25, 2.0);
+    auto nz = noise (fs, T, 0.003, 9);
+    for (size_t i = 0; i < v.size(); ++i) v[i] += nz[i];
+    for (bool track : { false, true })
+    {
+        std::array<double, VocalStudioAudioProcessor::kStages> best {}; double bestTotal = 1e30;
+        for (int run = 0; run < 3; ++run)
+        {
+            Rig r (fs, track);
+            r.p->setNonRealtime (false);
+            r.run (std::vector<float> (v.begin(), v.begin() + (long) fs));      // warm up (1 s), then measure
+            r.p->profileNs = {};
+            auto t0 = std::chrono::steady_clock::now();
+            r.run (v);
+            const double total = std::chrono::duration<double, std::nano> (std::chrono::steady_clock::now() - t0).count();
+            if (total < bestTotal) { bestTotal = total; best = r.p->profileNs; }
+        }
+        auto pct = [T] (double ns) { return ns / (T * 1e9) * 100.0; };
+        std::printf ("%s mode: total %.2f %% of one core\n", track ? "Track" : "Mix", pct (bestTotal));
+        double staged = 0;
+        for (int k = 0; k < VocalStudioAudioProcessor::kStages; ++k)
+        {
+            staged += best[(size_t) k];
+            if (best[(size_t) k] > 0) std::printf ("  %-24s %6.2f %%\n", VocalStudioAudioProcessor::stageName (k), pct (best[(size_t) k]));
+        }
+        std::printf ("  %-24s %6.2f %%\n", "rest (in/out, compare)", pct (bestTotal - staged));
+    }
 }
 } // namespace
 
 // Renders the editor (after some audio, so meters and readouts show something) to a PNG.
-static bool gShotReverbOff = false;
+static bool gShotReverbOff = false, gShotSomeOff = false, gShotCMajor = false;
 void screenshot (const juce::String& file)
 {
     const double fs = 48000.0;
-    Rig r (fs, false, [] (VocalStudioAudioProcessor& p) { if (gShotReverbOff) { set (p, IDs::revType, 0); set (p, IDs::dlyOn, 1); } });
+    Rig r (fs, false, [] (VocalStudioAudioProcessor& p)
+    {
+        if (gShotReverbOff) { set (p, IDs::revType, 0); set (p, IDs::dlyOn, 1); }
+        if (gShotSomeOff) { set (p, IDs::eqOn, 0); set (p, IDs::dynOn, 0); set (p, IDs::eq (2), 3); set (p, IDs::eq (6), -2); }   // to review the dimming
+        if (gShotCMajor) { set (p, IDs::key, 0); set (p, IDs::scale, 1); set (p, IDs::note (5), 0); }                              // C major, F switched off
+    });
     auto v = voice (fs, { { 0.1, 2.5, 64.3 } }, 2.6, 25, 2.0);
     auto nz = noise (fs, 2.6, 0.003, 9);
     for (size_t i = 0; i < v.size(); ++i) v[i] += nz[i];
@@ -2539,6 +3510,332 @@ void diagnoseKey()
 
 
 
+// --diag-pitchfile F [--key K] [--scale S] [--track] [--strength N] [--speed N] [--tol N]: a real recording
+// through the plugin with pitch correction on and everything else neutral (pitch settings: the plugin's
+// defaults unless given). For every sung note of 150 ms or longer: how far it sits from its target note
+// before and after, and how much of its movement (vibrato, drift) is left. Writes
+// test-output/pitch-<file>.md and the corrected audio (test-output/pitch-<file>-corrected.wav).
+void diagnosePitchFile (const juce::StringArray& args)
+{
+    using namespace pitchtargets;
+    juce::String path, suffix; int key = 0, scale = 0; bool track = false;
+    float strength = -1, speed = -1, tol = -1;                     // -1 = the plugin's default
+    auto keyFrom = [] (const juce::String& s)
+    {
+        if (s.containsOnly ("0123456789")) return juce::jlimit (0, 11, s.getIntValue());
+        static const std::pair<const char*, int> names[] { { "C", 0 }, { "C#", 1 }, { "Db", 1 }, { "D", 2 }, { "D#", 3 }, { "Eb", 3 },
+            { "E", 4 }, { "F", 5 }, { "F#", 6 }, { "Gb", 6 }, { "G", 7 }, { "G#", 8 }, { "Ab", 8 }, { "A", 9 }, { "A#", 10 }, { "Bb", 10 }, { "B", 11 } };
+        for (const auto& [n, k] : names) if (s.equalsIgnoreCase (n)) return k;
+        return 0;
+    };
+    auto scaleFrom = [] (const juce::String& s)
+    {
+        if (s.containsOnly ("0123456789")) return juce::jlimit (0, vs::Scales::kCount - 1, s.getIntValue());
+        for (int i = 0; i < vs::Scales::kCount; ++i) if (s.equalsIgnoreCase (vs::Scales::name (i))) return i;
+        return 0;
+    };
+    for (int i = 0; i < args.size(); ++i)
+    {
+        const auto a = args[i];
+        auto next = [&] { return i + 1 < args.size() ? args[++i] : juce::String(); };
+        if (a == "--key") key = keyFrom (next());
+        else if (a == "--scale") scale = scaleFrom (next());
+        else if (a == "--track") track = true;
+        else if (a == "--strength") strength = next().getFloatValue();
+        else if (a == "--speed") speed = next().getFloatValue();
+        else if (a == "--tol") tol = next().getFloatValue();
+        else if (a == "--suffix") suffix = next();
+        else if (! a.startsWith ("--")) path = a;
+    }
+    VocalStudioAudioProcessor loader;
+    const auto err = loader.loadFileTake (juce::File (path));
+    const auto* t = loader.player.getTake();
+    if (err.isNotEmpty() || t == nullptr) { std::printf ("%s: %s\n", path.toRawUTF8(), err.toRawUTF8()); return; }
+    const double fs = t->rate;
+    std::vector<float> x ((size_t) t->audio.getNumSamples());
+    for (size_t i = 0; i < x.size(); ++i)
+    {
+        float s = 0; for (int c = 0; c < t->audio.getNumChannels(); ++c) s += t->audio.getSample (c, (int) i);
+        x[i] = s / (float) t->audio.getNumChannels();
+    }
+    std::printf ("%s (%.1f s, %.0f Hz)\n", t->name.toRawUTF8(), x.size() / fs, fs);
+
+    Rig r (fs, track, [&] (VocalStudioAudioProcessor& p)
+    {
+        neutral (p);
+        set (p, IDs::pitchOn, 1); set (p, IDs::key, (float) key); set (p, IDs::scale, (float) scale);
+        if (strength >= 0) set (p, IDs::pitchStrength, strength);
+        if (speed >= 0) set (p, IDs::pitchSpeed, speed);
+        if (tol >= 0) set (p, IDs::pitchTolerance, tol);
+    });
+    auto val = [&r] (const char* id) { return r.p->apvts.getRawParameterValue (id)->load(); };
+    const juce::String settings = juce::String (track ? "Track" : "Mix") + " mode, Key " + vs::Scales::noteName (key) + " " + vs::Scales::name (scale)
+        + ", Strength " + juce::String (juce::roundToInt (val (IDs::pitchStrength))) + " %, Speed " + juce::String (juce::roundToInt (val (IDs::pitchSpeed)))
+        + " %, Tolerance " + juce::String (val (IDs::pitchTolerance), 1) + " cents";
+    std::printf ("  %s\n", settings.toRawUTF8());
+    const int L = r.p->getLatencySamples();
+    const auto y = r.run (x, 512, L);
+    const std::vector<float> out (y.begin() + L, y.begin() + L + (long) x.size());
+
+    // pitch every 10 ms, input and corrected output (lined up: the latency is taken off)
+    std::vector<double> ti, to;
+    const auto fi = yinTrack (x, fs, 0.01, ti), fo = yinTrack (out, fs, 0.01, to);
+    const size_t n = std::min (fi.size(), fo.size());
+    const double nanv = std::numeric_limits<double>::quiet_NaN();
+    std::vector<double> mi (n), mo (n);
+    for (size_t k = 0; k < n; ++k)
+    {
+        mi[k] = fi[k] > 0 ? 69.0 + 12.0 * std::log2 (fi[k] / 440.0) : nanv;
+        mo[k] = fo[k] > 0 ? 69.0 + 12.0 * std::log2 (fo[k] / 440.0) : nanv;
+    }
+    // notes in the input: the nearest semitone of a 90 ms average; a note ends after 30 ms without pitch
+    // or when that semitone changes for 60 ms or more
+    std::vector<int> q (n, -1);
+    for (size_t k = 0; k < n; ++k)
+    {
+        if (std::isnan (mi[k])) continue;
+        double s = 0; int c = 0;
+        for (size_t j = k >= 4 ? k - 4 : 0; j <= std::min (n - 1, k + 4); ++j) if (! std::isnan (mi[j])) { s += mi[j]; ++c; }
+        q[k] = (int) std::lround (s / c);
+    }
+    struct Seg { size_t a, b; };
+    std::vector<Seg> segs;
+    for (size_t k = 0; k < n;)
+    {
+        if (q[k] < 0) { ++k; continue; }
+        const size_t a = k; size_t last = k, j = k + 1;
+        for (; j < n; ++j)
+        {
+            if (q[j] < 0) { if (j - last > 3) break; continue; }
+            if (q[j] != q[a])
+            {
+                bool lasting = true;
+                for (size_t k2 = j; k2 < j + 6; ++k2) if (k2 >= n || q[k2] != q[j]) { lasting = false; break; }
+                if (lasting) break;
+            }
+            last = j;
+        }
+        segs.push_back ({ a, last + 1 });
+        k = j;
+    }
+    // per note: median pitch (robust against single wrong frames) against the target, and the movement
+    // around it (RMS, frames within 3 semitones of the median)
+    const int allowed = allowedPitchClasses (key, vs::Scales::mask (scale), 0);
+    auto median = [] (std::vector<double> v) { std::sort (v.begin(), v.end()); return v.empty() ? 0.0 : v[v.size() / 2]; };
+    auto movement = [] (const std::vector<double>& v, double m)
+    {
+        double s = 0; int c = 0;
+        for (double e : v) if (std::abs (e - m) < 3.0) { s += 1.0e4 * (e - m) * (e - m); ++c; }
+        return c ? std::sqrt (s / c) : 0.0;
+    };
+    struct Row { double t, len; int target; double inC, outC, inMove, outMove; };
+    std::vector<Row> rows;
+    for (const auto& sg : segs)
+    {
+        if (sg.b - sg.a < 15) continue;                           // 150 ms and longer
+        std::vector<double> vi, vo;
+        for (size_t k = sg.a + 4; k + 3 < sg.b; ++k)              // without the onset (40 ms) and the release (30 ms)
+        {
+            if (! std::isnan (mi[k])) vi.push_back (mi[k]);
+            if (! std::isnan (mo[k])) vo.push_back (mo[k]);
+        }
+        if (vi.size() < 8 || vo.size() < 8) continue;
+        const double a = median (vi), b = median (vo);
+        const int target = nearestAllowedNote (a, allowed);
+        rows.push_back ({ ti[sg.a], (double) (sg.b - sg.a) * 0.01, target, 100.0 * (a - target), 100.0 * (b - target), movement (vi, a), movement (vo, b) });
+    }
+    if (rows.empty()) { std::printf ("  no sung notes found\n"); return; }
+
+    auto share = [&rows] (bool corrected, double lim)
+    { int c = 0; for (auto& rw : rows) if (std::abs (corrected ? rw.outC : rw.inC) <= lim) ++c; return 100.0 * c / (double) rows.size(); };
+    auto medAbs = [&rows, &median] (bool corrected) { std::vector<double> v; for (auto& rw : rows) v.push_back (std::abs (corrected ? rw.outC : rw.inC)); return median (v); };
+    double mvIn = 0, mvOut = 0; int other = 0, worse = 0;
+    for (auto& rw : rows)
+    {
+        mvIn += rw.inMove; mvOut += rw.outMove;
+        if (std::abs (rw.outC) > 50.0) ++other;
+        if (std::abs (rw.outC) > std::abs (rw.inC) + 10.0) ++worse;
+    }
+    auto pct = [] (double v) { return juce::String (juce::roundToInt (v)) + " %"; };
+    auto cents = [] (double v) { return (v >= 0 ? "+" : "") + juce::String (v, 1) + " c"; };
+
+    juce::String md;
+    md << "# Pitch correction: " << t->name << "\n\n"
+       << settings << "; everything else neutral (no denoiser, EQ, dynamics or reverb). " << juce::String (x.size() / fs, 1) << " s at "
+       << juce::roundToInt (fs) << " Hz. Pitch measured with YIN every 10 ms, on the input and on the corrected output (latency taken off). "
+       << "A note = 150 ms or longer on one semitone; its pitch = the median over the note without the first 40 ms and the last 30 ms; "
+       << "its target = the nearest note the Key and Scale allow.\n\n"
+       << "| " << (int) rows.size() << " notes | Sung | Corrected |\n|---|---|---|\n"
+       << "| Median distance from the target note | " << juce::String (medAbs (false), 1) << " c | " << juce::String (medAbs (true), 1) << " c |\n"
+       << "| Notes within 10 cents | " << pct (share (false, 10)) << " | " << pct (share (true, 10)) << " |\n"
+       << "| Notes within 20 cents | " << pct (share (false, 20)) << " | " << pct (share (true, 20)) << " |\n"
+       << "| Movement within a note (vibrato, drift), mean RMS | " << juce::String (mvIn / rows.size(), 1) << " c | "
+       << juce::String (mvOut / rows.size(), 1) << " c (" << pct (100.0 * mvOut / std::max (1e-9, mvIn)) << " kept) |\n"
+       << "| Notes moved 10 cents or more further from their note | | " << worse << " |\n"
+       << "| Notes that ended up on another note (more than 50 c off) | | " << other << " |\n\n"
+       << "| # | Time | Note | Length | Sung | Corrected | Movement sung / corrected |\n|---|---|---|---|---|---|---|\n";
+    for (size_t i = 0; i < rows.size(); ++i)
+    {
+        const auto& rw = rows[i];
+        const int mins = (int) (rw.t / 60.0);
+        md << "| " << (int) i + 1 << " | " << mins << ":" << juce::String (rw.t - 60.0 * mins, 2).paddedLeft ('0', 5) << " | " << noteName (rw.target)
+           << " | " << juce::String (rw.len, 2) << " s | " << cents (rw.inC) << " | " << cents (rw.outC) << (std::abs (rw.outC) > 50.0 ? " (other note)" : "")
+           << " | " << juce::roundToInt (rw.inMove) << " / " << juce::roundToInt (rw.outMove) << " c |\n";
+    }
+    const auto tag = (scale == 0 ? juce::String ("Chromatic") : juce::String (vs::Scales::noteName (key)) + "-" + juce::String (vs::Scales::name (scale)).replaceCharacter (' ', '-'))
+                     + (track ? "-Track" : "") + suffix;
+    const auto base = juce::File::createLegalFileName (juce::File (path).getFileNameWithoutExtension()) + "-" + tag;
+    const auto dir = juce::File::getCurrentWorkingDirectory().getChildFile ("test-output");
+    dir.createDirectory();
+    const auto mdFile = dir.getChildFile ("pitch-" + base + ".md"), wavFile = dir.getChildFile ("pitch-" + base + "-corrected.wav");
+    mdFile.replaceWithText (md);
+    wavFile.deleteFile();
+    {
+        juce::WavAudioFormat wav;
+        std::unique_ptr<juce::OutputStream> os (wavFile.createOutputStream());
+        std::unique_ptr<juce::AudioFormatWriter> w (os != nullptr ? wav.createWriterFor (os.get(), fs, 1, 24, {}, 0) : nullptr);
+        if (w != nullptr)
+        {
+            os.release();
+            const float* ch[] { out.data() };
+            w->writeFromFloatArrays (ch, 1, (int) out.size());
+        }
+    }
+    std::printf ("  %d notes. Median distance from the target: sung %.1f c, corrected %.1f c. Within 10 c: %.0f %% -> %.0f %%; within 20 c: %.0f %% -> %.0f %%\n",
+                 (int) rows.size(), medAbs (false), medAbs (true), share (false, 10), share (true, 10), share (false, 20), share (true, 20));
+    std::printf ("  movement within notes: %.1f c -> %.1f c (%.0f %% kept); moved 10 c or more further off: %d; on another note: %d\n",
+                 mvIn / rows.size(), mvOut / rows.size(), 100.0 * mvOut / std::max (1e-9, mvIn), worse, other);
+    std::printf ("  written: %s\n           %s\n", mdFile.getFullPathName().toRawUTF8(), wavFile.getFullPathName().toRawUTF8());
+}
+
+// --diag-pitchtrace F T0 T1: the pitch corrector alone (defaults, Chromatic, Mix mode's 60 Hz floor) on a
+// stretch of a real recording, every 10 ms: the pitch it reads, the note center, the note it heads for,
+// dev after the tolerance, the slide fade, the note segment, and the correction applied to that moment;
+// plus YIN on the input and on the output (latency taken off). Starts 3 s early so its state is real
+// (--from S: at S seconds instead). --plugin: through the whole plugin in Mix mode instead.
+void diagnosePitchTrace (const juce::StringArray& args)
+{
+    using namespace pitchtargets;
+    if (args.size() < 3) { std::printf ("usage: --diag-pitchtrace FILE T0 T1 [--plugin] [--from SECONDS]\n"); return; }
+    const double t0 = args[1].getDoubleValue(), t1 = args[2].getDoubleValue();
+    VocalStudioAudioProcessor loader;
+    const auto err = loader.loadFileTake (juce::File (args[0]));
+    const auto* t = loader.player.getTake();
+    if (err.isNotEmpty() || t == nullptr) { std::printf ("%s\n", err.toRawUTF8()); return; }
+    const int fromArg = args.indexOf ("--from");
+    const double fs = t->rate, from = fromArg >= 0 && fromArg + 1 < args.size() ? args[fromArg + 1].getDoubleValue() : std::max (0.0, t0 - 3.0);
+    const auto a = (size_t) (from * fs), b = std::min ((size_t) t->audio.getNumSamples(), (size_t) ((t1 + 0.5) * fs));
+    std::vector<float> x (b - a);
+    for (size_t i = 0; i < x.size(); ++i)
+    {
+        float s = 0; for (int c = 0; c < t->audio.getNumChannels(); ++c) s += t->audio.getSample (c, (int) (a + i));
+        x[i] = s / (float) t->audio.getNumChannels();
+    }
+    // --plugin: the whole plugin (Mix mode, neutral, pitch defaults; its analysis hears the input before the
+    // denoiser): the correction applied at each moment, the output pitch, and the note logic's state
+    if (args.contains ("--plugin"))
+    {
+        struct Run { std::vector<double> corrAtFrame; int hop = 0, look = 0, lead = 0; double off = 0; std::vector<float> out;
+                     std::vector<vs::PitchCorrector::DebugState> st; std::vector<float> midi; };
+        Run runs[1];
+        for (auto& rn : runs)
+        {
+            Rig r (fs, false, [] (VocalStudioAudioProcessor& p) { neutral (p); set (p, IDs::pitchOn, 1); });
+            const auto& pc = r.p->pitchForTests();
+            const auto d0 = pc.debugState();
+            rn.hop = d0.hop; rn.look = d0.lookahead; rn.lead = d0.lead; rn.off = d0.frameOffset;
+            const int L = r.p->getLatencySamples();
+            std::vector<float> y;
+            std::vector<float> xin (x); xin.resize (x.size() + (size_t) L, 0.0f);
+            y.reserve (xin.size());
+            for (size_t s = 0; s < xin.size(); s += (size_t) rn.hop)
+            {
+                const int n = (int) std::min<size_t> ((size_t) rn.hop, xin.size() - s);
+                std::vector<float> blk (xin.begin() + (long) s, xin.begin() + (long) s + n);
+                auto o = r.run (blk, n);
+                y.insert (y.end(), o.begin(), o.end());
+                rn.corrAtFrame.push_back (pc.debugState().corr);
+                rn.st.push_back (pc.debugState()); rn.midi.push_back (pc.curMidi.load());
+            }
+            rn.out.assign (y.begin() + L, y.begin() + L + (long) x.size());
+        }
+        const int D = runs[0].lead;                                // the chain's delay before the pitch stage
+        std::vector<double> ti, ta;
+        const auto fi = yinTrack (x, fs, 0.005, ti), fa = yinTrack (runs[0].out, fs, 0.005, ta);
+        auto at = [] (const std::vector<double>& f, const std::vector<double>& tm, double tt)
+        {
+            size_t best = 0; for (size_t i = 0; i < tm.size(); ++i) if (std::abs (tm[i] - tt) < std::abs (tm[best] - tt)) best = i;
+            return f.empty() || f[best] <= 0 ? 0.0 : 69.0 + 12.0 * std::log2 (f[best] / 440.0);
+        };
+        auto pc2 = [] (double m) { if (m <= 0) return juce::String ("     -     "); const int nn = (int) std::lround (m);
+                                   return (noteName (nn) + juce::String (100.0 * (m - nn) >= 0 ? "+" : "") + juce::String (juce::roundToInt (100.0 * (m - nn)))).paddedRight (' ', 11); };
+        auto corrAt = [&] (const Run& rn, double hostSec)
+        {
+            // frame k sits at x-time k*hop + off; x runs D samples behind the host input (lead runs: off includes D)
+            const double xs = (hostSec - from) * fs + D;
+            const long k = std::lround ((xs - rn.off) / rn.hop);
+            const long j = k + rn.look;                               // decided when that many more frames were in
+            return j >= 0 && j < (long) rn.corrAtFrame.size() ? 100.0 * rn.corrAtFrame[(size_t) j] : 0.0;
+        };
+        std::printf ("%s %.2f-%.2f s, plugin Mix mode (look-ahead %d frames, analysis lead %d samples)\n",
+                     t->name.toRawUTF8(), t0, t1, runs[0].look, runs[0].lead);
+        // the note logic's state at the frame analyzed for that moment: reads / center / note / segment
+        auto stateAt = [&] (const Run& rn, double hostSec)
+        {
+            const double xs = (hostSec - from) * fs + D;
+            const long k = std::lround ((xs - rn.off) / rn.hop);
+            if (k < 0 || k >= (long) rn.st.size()) return juce::String();
+            const auto& s = rn.st[(size_t) k];
+            if (! s.voiced) return juce::String ("   (unvoiced)            seg ") + juce::String ((int) (s.seg % 1000));
+            return pc2 (rn.midi[(size_t) k]) + " " + pc2 (s.center) + " " + (s.note > 0 ? noteName (s.note) : juce::String ("-")).paddedRight (' ', 4)
+                   + " seg " + juce::String ((int) (s.seg % 1000));
+        };
+        std::printf ("  time    | YIN in      | corr     out         | reads / center / note\n");
+        for (double tt = t0 - 0.2; tt <= t1 + 0.1; tt += 0.01)
+            std::printf ("  %7.3f | %s | %+6.1f c %s | %s\n", tt, pc2 (at (fi, ti, tt - from)).toRawUTF8(),
+                         corrAt (runs[0], tt), pc2 (at (fa, ta, tt - from)).toRawUTF8(), stateAt (runs[0], tt).toRawUTF8());
+        return;
+    }
+    vs::PitchCorrector pc;
+    pc.prepare (fs, 512, 60.0);
+    pc.setParams ({});
+    pc.setEnabled (true);
+    const auto d0 = pc.debugState();
+    const int hop = d0.hop, look = d0.lookahead, L = pc.getLatency();
+    std::vector<float> y (x.size() + (size_t) L, 0.0f);
+    std::copy (x.begin(), x.end(), y.begin());
+    struct Row { double t; float m; vs::PitchCorrector::DebugState s; };
+    std::vector<Row> rows;
+    for (size_t s = 0; s < y.size(); s += (size_t) hop)
+    {
+        const int n = (int) std::min<size_t> ((size_t) hop, y.size() - s);
+        pc.process (&y[s], n);
+        rows.push_back ({ from + ((double) (s + (size_t) n) - fs / 60.0) / fs, pc.curMidi.load(), pc.debugState() });   // frame center ~ half a YIN span back
+    }
+    const std::vector<float> out (y.begin() + L, y.begin() + L + (long) x.size());
+    std::vector<double> ti, to;
+    const auto fi = yinTrack (x, fs, 0.005, ti), fo = yinTrack (out, fs, 0.005, to);
+    auto at = [] (const std::vector<double>& f, const std::vector<double>& tm, double tt)
+    {
+        size_t best = 0; for (size_t i = 0; i < tm.size(); ++i) if (std::abs (tm[i] - tt) < std::abs (tm[best] - tt)) best = i;
+        return f.empty() || f[best] <= 0 ? 0.0 : 69.0 + 12.0 * std::log2 (f[best] / 440.0);
+    };
+    auto pc2 = [] (double m) { if (m <= 0) return juce::String ("     -     "); const int nn = (int) std::lround (m);
+                               return (noteName (nn) + juce::String (100.0 * (m - nn) >= 0 ? "+" : "") + juce::String (juce::roundToInt (100.0 * (m - nn)))).paddedRight (' ', 11); };
+    std::printf ("%s %.2f-%.2f s (hop %d, lookahead %d frames = %.0f ms, latency %d)\n", t->name.toRawUTF8(), t0, t1, hop, look, 1000.0 * look * hop / fs, L);
+    std::printf ("  time    | corrector reads | center      | note | dev    tf    seg | corr applied | YIN in      | YIN out\n");
+    for (size_t k = 0; k < rows.size(); k += 4)
+    {
+        const auto& r = rows[k];
+        if (r.t < t0 - 0.3 || r.t > t1 + 0.2) continue;
+        const double corrApplied = k + (size_t) look < rows.size() ? rows[k + (size_t) look].s.corr : 0.0;
+        std::printf ("  %7.3f | %s | %s | %-4s | %+5.0f  %.2f  %3d | %+6.1f c     | %s | %s\n", r.t,
+                     (r.s.voiced ? pc2 (r.m) : juce::String ("     -     ")).toRawUTF8(), (r.s.voiced ? pc2 (r.s.center) : juce::String ("     -     ")).toRawUTF8(),
+                     r.s.voiced && r.s.note > 0 ? noteName (r.s.note).toRawUTF8() : "-", 100.0 * r.s.dev, (double) r.s.tf, (int) (r.s.seg % 1000), 100.0 * corrApplied,
+                     pc2 (at (fi, ti, r.t - from)).toRawUTF8(), pc2 (at (fo, to, r.t - from)).toRawUTF8());
+    }
+}
+
 // --diag-keyfile F...: the key of real recordings, as the new detector and as 1.3.0's read it
 void diagnoseKeyFile (const juce::StringArray& files)
 {
@@ -2750,11 +4047,35 @@ void diagnoseLoad (const juce::StringArray& files)
 int main (int argc, char** argv)
 {
     juce::ScopedJuceInitialiser_GUI gui;
+    for (int i = 1; i < argc; ++i) if (juce::String (argv[i]) == "--diag-sib" && i + 1 < argc) { juce::StringArray a; a.add (argv[i + 1]); diagnoseSibilance (a); return 0; }
+    for (int i = 1; i < argc; ++i) if (juce::String (argv[i]) == "--diag-res") { diagnoseResonance (i + 1 < argc ? std::atof (argv[i + 1]) : 2800.0); return 0; }
+    for (int i = 1; i < argc; ++i) if (juce::String (argv[i]) == "--test-roomres") { testDeroom(); testResonance(); std::printf ("%d failure(s)\n", failures); return failures; }
+    for (int i = 1; i < argc; ++i) if (juce::String (argv[i]) == "--test-breath") { testBreath(); testDeessRealLevels(); testDeessAndPlosive(); std::printf ("%d failure(s)\n", failures); return failures; }
+    for (int i = 1; i < argc; ++i) if (juce::String (argv[i]) == "--diag-controls")
+    {
+        juce::StringArray a; for (int j = i + 1; j < argc; ++j) a.add (argv[j]);
+        diagnoseControls (a); return 0;
+    }
+    for (int i = 1; i < argc; ++i) if (juce::String (argv[i]) == "--diag-breathfile")
+    {
+        juce::StringArray a; for (int j = i + 1; j < argc; ++j) a.add (argv[j]);
+        diagnoseBreathFile (a); return 0;
+    }
     for (int i = 1; i < argc; ++i) if (juce::String (argv[i]) == "--diag-key") { diagnoseKey(); return 0; }
     for (int i = 1; i < argc; ++i) if (juce::String (argv[i]) == "--diag-keyfile")
     {
         juce::StringArray f; for (int j = i + 1; j < argc; ++j) f.add (argv[j]);
         diagnoseKeyFile (f); return 0;
+    }
+    for (int i = 1; i < argc; ++i) if (juce::String (argv[i]) == "--diag-pitchtrace")
+    {
+        juce::StringArray a; for (int j = i + 1; j < argc; ++j) a.add (argv[j]);
+        diagnosePitchTrace (a); return 0;
+    }
+    for (int i = 1; i < argc; ++i) if (juce::String (argv[i]) == "--diag-pitchfile")
+    {
+        juce::StringArray a; for (int j = i + 1; j < argc; ++j) a.add (argv[j]);
+        diagnosePitchFile (a); return 0;
     }
     for (int i = 1; i < argc; ++i) if (juce::String (argv[i]) == "--diag-natural") { diagnoseNatural(); return 0; }
     for (int i = 1; i < argc; ++i) if (juce::String (argv[i]) == "--diag-defaults") { diagnoseDefaults(); return 0; }
@@ -2789,9 +4110,15 @@ int main (int argc, char** argv)
     for (int i = 1; i < argc; ++i) if (juce::String (argv[i]) == "--only-file") { testFilePlayer(); testAnalyze(); return failures; }
     for (int i = 1; i < argc; ++i) if (juce::String (argv[i]) == "--only-key") { testAnalyze(); testKeyDetection(); return failures; }
     for (int i = 1; i < argc; ++i) if (juce::String (argv[i]) == "--only-natural") { testNaturalCorrection(); return failures; }
+    for (int i = 1; i < argc; ++i) if (juce::String (argv[i]) == "--only-pitch") { testPitch(); testNaturalCorrection(); testPitchTargets(); return failures; }
+    for (int i = 1; i < argc; ++i) if (juce::String (argv[i]) == "--only-switches") { testSectionSwitches(); testStateAndModes(); testPrepareRace(); return failures; }
+    for (int i = 1; i < argc; ++i) if (juce::String (argv[i]) == "--only-cpu") { testCpu(); return failures; }
+    for (int i = 1; i < argc; ++i) if (juce::String (argv[i]) == "--diag-profile") { diagnoseProfile(); return 0; }
     for (int i = 1; i < argc; ++i) if (juce::String (argv[i]) == "--screenshot" && i + 1 < argc)
     {
         for (int j = 1; j < argc; ++j) if (juce::String (argv[j]) == "--reverb-off") gShotReverbOff = true;   // and the delay on
+        for (int j = 1; j < argc; ++j) if (juce::String (argv[j]) == "--some-off") gShotSomeOff = true;       // TONE EQ and DYNAMICS off
+        for (int j = 1; j < argc; ++j) if (juce::String (argv[j]) == "--c-major") gShotCMajor = true;         // pitch in C major, F off
         for (int j = 1; j < argc; ++j) if (juce::String (argv[j]) == "--standalone") VocalStudioAudioProcessor::forceStandaloneUi = true;
         screenshot (argv[i + 1]); return 0;
     }
@@ -2804,11 +4131,16 @@ int main (int argc, char** argv)
     testSilenceAndExtremes();
     testPitch();
     testDeessAndPlosive();
+    testBreath();
+    testDeessRealLevels();
+    testDeroom();
+    testResonance();
     testConsonant();
     testDenoise();
     testSustainedNote();
     testRecovery();
     testNaturalCorrection();
+    testPitchTargets();
     testLabSignals();
     testSilenceAndBuzz();
     testAudioThread();
@@ -2817,6 +4149,8 @@ int main (int argc, char** argv)
     testFilePlayer();
     testDelaySync();
     testStateAndModes();
+    testSectionSwitches();
+    testPrepareRace();
     testClickScan();
     testCpu();
 

@@ -7,7 +7,11 @@
 // 2. Note decisions: the note CENTER is a slow (two-pole) average of the sung pitch, so vibrato,
 //    scoops and fast slides stay as sung; only the center is pulled toward the nearest allowed
 //    note. Fast pitch movement (slides) fades the correction out; a tolerance leaves small
-//    deviations alone; strength sets how far it goes. Hysteresis keeps it from flipping notes.
+//    deviations alone; strength sets how far it goes. Near the midpoint between two allowed notes
+//    the correction fades out (a note sung a quarter tone off stays as sung, and a change of mind
+//    about the note can't be heard), and a voice that is clearly at another allowed note than the
+//    one the center heads for (a fast run) isn't pushed away from it. After a note's onset its
+//    center starts again from where the voice has settled, not from the first reading (a scoop).
 //    Each note is a segment: it starts after silence, at a jump, or (legato) when the voice has
 //    moved well away from the center and settled there - the center then starts at the new pitch
 //    instead of gliding over from the old note (which pulled toward the notes in between).
@@ -69,9 +73,13 @@ public:
     };
 
     // minHz sets the lowest pitch tracked, and with it the latency (about 3 periods of it).
-    void prepare (double fs, int maxBlock, double minHz = 60.0, double maxHz = 1100.0)
+    // analysisLead: process() may be given the analysis signal 'analysisLead' samples ahead of the audio
+    // it corrects (the input before a stage with that latency); the note decisions see that much further
+    // ahead, at no extra latency.
+    void prepare (double fs, int maxBlock, double minHz = 60.0, double maxHz = 1100.0, int analysisLead = 0)
     {
         sr = fs;
+        lead = std::max (0, analysisLead);
         dec = std::max (1, (int) std::lround (fs / 12000.0));
         const double fsd = fs / dec;
         hop = dec * std::max (1, (int) std::lround (fs * 0.0025 / dec));
@@ -87,7 +95,7 @@ public:
         // behind the input, the analysis knows them up to half a YIN span behind it. The difference
         // (minus two hops of margin) is free lookahead: 35 ms with the 60 Hz floor (Mix mode), 20 ms
         // with 100 Hz (Track mode), at 48 kHz.
-        lookahead = std::max (0, (int) std::floor ((latency - maxR - 0.5 * (winD + maxLagD) * dec) / hop) - 2);
+        lookahead = std::max (0, (int) std::floor ((latency - maxR - 0.5 * (winD + maxLagD) * dec + lead) / hop) - 2);
 
         int s = 1; while (s < latency * 4 + maxBlock + 8192) s <<= 1;
         inBuf.assign ((size_t) s, 0.0f); inMask = s - 1;
@@ -123,7 +131,7 @@ public:
         synth = 0.0; lastSpacing = (double) unvStep;
         gridE = gridPull = 0.0; gridDrift = 1.0; gridSeg = -1; gridValid = false;
         outPos = -latency;
-        c1 = c2 = cPrev = 0.0; slope = 0.0; corr = 0.0; note = -1000; wasVoiced = false;
+        c1 = c2 = cPrev = d1 = d2 = 0.0; slope = 0.0; corr = 0.0; note = -1000; wasVoiced = false; seeded = true;
         jumpM = jumpTime = goodPeriod = mAcc = 0.0;
         decidedCount = 0; segCount = 0; awayTime = 0.0; recent.fill (0.0); recentN = 0;
         lastDev = lastTf = 0.0f;
@@ -138,9 +146,15 @@ public:
     std::atomic<int> curNote { -1 };
     int64_t statShifted = 0, statPulled = 0;     // tests: shifted grains, and those drifting onto the grid
 
-    // mono, in place; output = input delayed by getLatency(), pitch-corrected
-    void process (float* x, int n)
+    // tests: the note logic after the latest analysis frame (read-only; VocalTest --diag-pitchtrace)
+    struct DebugState { bool voiced; double center, slope; int note; float dev, tf; int64_t seg; double corr; int hop, lookahead, lead; double frameOffset; };
+    DebugState debugState() const { return { wasVoiced, c2, slope, note, lastDev, lastTf, segCount, corr, hop, lookahead, lead, frameOff() }; }
+
+    // mono, in place; output = input delayed by getLatency(), pitch-corrected. 'ana' (optional): the
+    // signal to analyze, prepare()'s analysisLead samples ahead of x (x itself when null)
+    void process (float* x, int n, const float* ana = nullptr)
     {
+        if (ana == nullptr) ana = x;
         int i = 0;
         while (i < n)
         {
@@ -148,11 +162,10 @@ public:
             const int m = std::min (toHop, n - i);
             for (int j = 0; j < m; ++j)
             {
-                const float v = x[i + j];
-                inBuf[(size_t) ((inPos + j) & inMask)] = v;
+                inBuf[(size_t) ((inPos + j) & inMask)] = x[i + j];
                 // the period is measured on a high-passed copy (below the lowest note tracked):
                 // low-frequency noise drifting across the analysis window would pull it short
-                const float hv = anHp[1].process (anHp[0].process (v, 0), 0);
+                const float hv = anHp[1].process (anHp[0].process (ana[i + j], 0), 0);
                 anBuf[(size_t) ((inPos + j) & inMask)] = hv;
                 float d = decLp[1].process (decLp[0].process (hv, 0), 0);
                 if (((inPos + j) % dec) == 0) { decBuf[(size_t) (decPos & decMask)] = d; ++decPos; }
@@ -183,7 +196,7 @@ private:
     // note began, and which note it belongs to)
     struct Frame
     {
-        double center = 0; float period = 0; float ratio = 1; bool voiced = false;
+        double center = 0; float period = 0; float ratio = 1; bool voiced = false; int note = -1000; float midi = 0;
         float dev = 0, tf = 0, vt = 0; int64_t seg = -1;
     };
 
@@ -283,9 +296,9 @@ private:
         }
         const int c = best - lo;
         if (c <= 0 || c >= count - 1) return best;
-        const double a = dv[(size_t) c - 1], b = dv[(size_t) c], d2 = dv[(size_t) c + 1];
-        const double den = a - 2 * b + d2;
-        const double off = den > 0 ? 0.5 * (a - d2) / den : 0.0;
+        const double a = dv[(size_t) c - 1], b = dv[(size_t) c], e = dv[(size_t) c + 1];
+        const double den = a - 2 * b + e;
+        const double off = den > 0 ? 0.5 * (a - e) / den : 0.0;
         return best + std::clamp (off, -0.5, 0.5);
     }
 
@@ -315,7 +328,7 @@ private:
                 // the grain marks: keep the last good period for them
                 for (double h : { 2.0, 3.0, 4.0, 5.0, 0.5 })
                     if (std::abs (m - (mAcc - 12.0 * std::log2 (h))) < 0.3) { period = goodPeriod; break; }
-                fr.dev = lastDev; fr.tf = lastTf; fr.vt = (float) voicedTime; fr.seg = segCount;   // as before the slip
+                fr.dev = lastDev; fr.tf = lastTf; fr.vt = (float) voicedTime; fr.seg = segCount; fr.note = note; fr.midi = (float) mAcc;   // as before the slip
                 return;
             }
             wasVoiced = false;                       // a new note: start over below
@@ -328,6 +341,33 @@ private:
         if (! wasVoiced) startNote (m, 0.0);
         wasVoiced = true;
         voicedTime += dt;
+        // Once a note's onset (which stays as sung) is over, its center starts again from where the voice
+        // has settled - the median of the latest look-ahead's worth of readings, once they lie within 0.15
+        // semitone - instead of from the note's first reading, which may be the start of a scoop or an
+        // overshoot. (Decisions run that look-ahead behind the analysis, so they get it in time.)
+        if (! seeded && voicedTime >= 0.06 + lookahead * dt)
+        {
+            const int64_t first = std::max ({ segStart + (int64_t) std::lround (0.06 / dt), frameCount - lookahead, frameCount - kFrameRing + 1 });
+            int n = 0;
+            for (int64_t k = first; k < frameCount && n < (int) seedBuf.size() - 1; ++k)
+            {
+                const Frame& g = frames[(size_t) (k & (kFrameRing - 1))];
+                if (g.voiced && g.seg == segCount) seedBuf[(size_t) n++] = g.midi;
+            }
+            seedBuf[(size_t) n++] = m;
+            if (n >= 4)
+            {
+                std::sort (seedBuf.begin(), seedBuf.begin() + n);
+                const int trim = n >= 8 ? 1 : 0;              // one stray reading at each end doesn't count
+                if (seedBuf[(size_t) (n - 1 - trim)] - seedBuf[(size_t) trim] < 0.15)
+                {
+                    c1 = c2 = cPrev = d1 = d2 = seedBuf[(size_t) (n / 2)];
+                    note = -1000;
+                    seeded = true;
+                }
+            }
+            if (voicedTime >= 0.06 + lookahead * dt + 0.25) seeded = true;   // never settled: keep the running center
+        }
         // Legato: the voice has left the note's center by more than 0.6 semitone for 60 ms and has
         // settled (its last 25 ms within a quarter tone): a new note, centered where it settled.
         // (Vibrato, even +-1 semitone wide, never stays out that far for 60 ms.)
@@ -336,7 +376,18 @@ private:
         {
             double lo = 1e9, hi = -1e9, sum = 0.0;
             for (double r : recent) { lo = std::min (lo, r); hi = std::max (hi, r); sum += r; }
-            if (hi - lo < 0.25) startNote (sum / kRecent, 0.06);   // (correction fades in over the next 40 ms)
+            if (hi - lo < 0.25)
+            {
+                const int64_t away = (int64_t) std::lround (awayTime / dt);
+                startNote (sum / kRecent, 0.06);   // (correction fades in over the next 40 ms)
+                // the frames since the voice left the old note, where still undecided, belong to the new
+                // one: they stay as sung (its onset) instead of getting the old note's correction
+                for (int64_t k = std::max (decidedCount, frameCount - away); k < frameCount; ++k)
+                {
+                    Frame& g = frames[(size_t) (k & (kFrameRing - 1))];
+                    if (g.voiced) { g.seg = segCount; g.vt = 0.06f; }
+                }
+            }
         }
         // note center: two-pole average; speed 0..1 -> 300 ms .. 25 ms
         const double tau = 0.300 * std::pow (0.025 / 0.300, (double) params.speed);
@@ -344,36 +395,58 @@ private:
         c1 += k * (m - c1);
         c2 += k * (c1 - c2);
         const double c = c2;
+        // which note it is, is decided on a center of its own at the default pace (100 ms), whatever the
+        // Speed: at a fast Speed the center follows the vibrato, and the note must not follow it too
+        const double kd = 1.0 - std::exp (-dt / 0.1);
+        d1 += kd * (m - d1);
+        d2 += kd * (d1 - d2);
         const double sl = std::abs (c - cPrev) / dt;  cPrev = c;
         slope += (1.0 - std::exp (-dt / 0.03)) * (sl - slope);
         // slides: above ~4 semitones/s the correction fades out, gone at ~12
         const double tf = std::clamp (1.0 - (slope - 4.0) / 8.0, 0.0, 1.0);
 
-        // nearest allowed note, with hysteresis
+        // nearest allowed note (a little hysteresis: near the midpoint the correction is faded out anyway)
         const int allowed = allowedMask();
-        const int cand = nearestAllowed (c, allowed);
-        if (note < -100 || ! isAllowed (note, allowed) || std::abs (c - cand) < std::abs (c - note) - 0.12)
+        const int cand = nearestAllowed (d2, allowed);
+        if (note < -100 || ! isAllowed (note, allowed) || std::abs (d2 - cand) < std::abs (d2 - note) - 0.03)
             note = cand;
         curNote.store (note);
         double dev = note - c;
         const double tol = params.toleranceCents / 100.0;
         dev = dev > 0 ? std::max (0.0, dev - tol) : std::min (0.0, dev + tol);
-        fr.dev = lastDev = (float) dev; fr.tf = lastTf = (float) tf; fr.vt = (float) voicedTime; fr.seg = segCount;
+        // Near the midpoint between two allowed notes it's anyone's guess which one was meant: the
+        // correction fades out there (all of it from 15 cents away from the midpoint, none at it). A note
+        // sung a quarter tone off stays as sung, and a change of mind about the note can't be heard.
+        {
+            const int other = nextAllowed (note, d2 >= note ? 1 : -1, allowed);
+            const double x = std::clamp (std::abs (d2 - 0.5 * (note + other)) / 0.15, 0.0, 1.0);
+            dev *= x * x * (3.0 - 2.0 * x);
+        }
+        fr.dev = lastDev = (float) dev; fr.tf = lastTf = (float) tf; fr.vt = (float) voicedTime; fr.seg = segCount; fr.note = note; fr.midi = (float) m;
     }
 
     void startNote (double m, double startTime)
     {
-        c1 = c2 = cPrev = m; slope = 0.0; note = -1000; voicedTime = startTime; awayTime = 0.0;
+        c1 = c2 = cPrev = d1 = d2 = m; slope = 0.0; note = -1000; voicedTime = startTime; awayTime = 0.0;
+        seeded = startTime > 0.0;                    // a legato note starts where the voice settled
+        segStart = frameCount;                       // (the frame being analyzed)
         ++segCount;
     }
+    static int nextAllowed (int n, int dir, int mask)
+    {
+        for (int k = 1; k <= 12; ++k) if (isAllowed (n + dir * k, mask)) return n + dir * k;
+        return n + dir * 12;
+    }
 
-    // Decide the ratio of the frame 'lookahead' frames back. Its correction is the one worked out at the
-    // latest frame of the same note within that lookahead: by then the two-pole center has caught up
-    // by those 20-40 ms. The first 60 ms of a note stay as sung (scoops into notes are natural, and the
-    // slope estimate needs that long to tell a held note from a glide); a legato note fades in over 40 ms.
+    // Decide the ratio of the frame 'lookahead' frames back (20-40 ms; 75-80 ms more in Mix mode, whose
+    // analysis hears the input before the denoiser). Its correction is the one worked out at the latest
+    // frame of the same note within that lookahead: by then the two-pole center has caught up. The first
+    // 60 ms of a note stay as sung (scoops into notes are natural, and the slope estimate needs that long to
+    // tell a held note from a glide); a legato note fades in over 40 ms.
     void finalize()
     {
         const double dt = (double) hop / sr;
+        const int allowedNow = allowedMask();
         while (decidedCount < frameCount - lookahead)
         {
             Frame& f = frames[(size_t) (decidedCount & (kFrameRing - 1))];
@@ -388,7 +461,16 @@ private:
                     src = &g;
                 }
                 const double onset = std::clamp ((f.vt - 0.06) / 0.04, 0.0, 1.0);
-                target = std::clamp ((double) params.strength * src->tf * onset * src->dev, -2.0, 2.0);
+                double away = 1.0;
+                if (f.period > 0.0f && src->note > -100)
+                {
+                    // a voice that is clearly at another allowed note than the one the center heads for
+                    // (a fast run the center can't follow) isn't pushed away from it
+                    const double mf = 69.0 + 12.0 * std::log2 (sr / f.period / params.refA4);
+                    const double further = std::abs (mf - src->note) - std::abs (mf - nearestAllowed (mf, allowedNow));
+                    away = std::clamp ((0.6 - further) / 0.1, 0.0, 1.0);
+                }
+                target = std::clamp ((double) params.strength * src->tf * onset * src->dev * away, -2.0, 2.0);
             }
             corr += (1.0 - std::exp (-dt / (f.voiced ? 0.012 : 0.015))) * (target - corr);
             if (std::abs (corr) < 1e-7 && target == 0.0) corr = 0.0;
@@ -423,13 +505,13 @@ private:
 
     //---------------------------------------------------------------- frames lookup
     // pitch-track value at time t (linear between frames); false if not known yet
+    // frame k center, in the corrected audio's samples = k*hop + frameOff() (frame k analyzed when
+    // inPos = (k+1)*hop; the analysis signal runs 'lead' samples ahead of that audio)
+    double frameOff() const { return (double) hop - 0.5 * (winD + maxLagD) * dec + lead; }
     bool track (double t, Frame& out) const
     {
         if (frameCount < 2) return false;
-        const Frame& f0 = frames[0];
-        juce::ignoreUnused (f0);
-        // frame k center = k*hop + hop - 0.5*span*dec  (frame k analyzed when inPos = (k+1)*hop)
-        const double off = (double) hop - 0.5 * (winD + maxLagD) * dec;
+        const double off = frameOff();
         const double fk = (t - off) / hop;
         int64_t k = (int64_t) std::floor (fk);
         if (k >= frameCount - 1) return false;
@@ -444,17 +526,9 @@ private:
         else out.period = w < 0.5 ? a.period : b.period;
         return true;
     }
-    double knownUntil() const
-    {
-        const double off = (double) hop - 0.5 * (winD + maxLagD) * dec;
-        return (double) (frameCount - 1) * hop + off;
-    }
+    double knownUntil() const { return (double) (frameCount - 1) * hop + frameOff(); }
     // is the ratio at time t decided yet (both frames it is interpolated between)?
-    bool decided (double t) const
-    {
-        const double off = (double) hop - 0.5 * (winD + maxLagD) * dec;
-        return (int64_t) std::floor ((t - off) / hop) + 1 < decidedCount;
-    }
+    bool decided (double t) const { return (int64_t) std::floor ((t - frameOff()) / hop) + 1 < decidedCount; }
 
     //---------------------------------------------------------------- analysis marks
     inline float in (int64_t p) const { return p < 0 || p >= inPos ? 0.0f : inBuf[(size_t) (p & inMask)]; }
@@ -635,7 +709,7 @@ private:
     }
 
     double sr = 48000.0, pMax = 800.0;
-    int dec = 4, hop = 120, maxLagD = 200, minLagD = 10, winD = 200, maxR = 1000, latency = 2500, unvStep = 240;
+    int dec = 4, hop = 120, maxLagD = 200, minLagD = 10, winD = 200, maxR = 1000, latency = 2500, unvStep = 240, lead = 0;
     std::vector<float> inBuf, anBuf, outAcc, decBuf, sinc;
     std::array<Biquad, 2> anHp;
     int inMask = 0, decMask = 0;
@@ -656,5 +730,9 @@ private:
     int lookahead = 0;                            // frames between analysis and decision
     double awayTime = 0.0; float lastDev = 0.0f, lastTf = 0.0f;
     int note = -1000;
+    bool seeded = true;                           // the note's center has started again where the voice settled
+    double d1 = 0, d2 = 0;                        // the center the note decision uses (100 ms, whatever the Speed)
+    int64_t segStart = 0;                         // first frame of the current note
+    std::array<double, 128> seedBuf {};           // a note's latest readings after its onset
 };
 } // namespace vs

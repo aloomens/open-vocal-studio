@@ -4,6 +4,15 @@
 
 using namespace juce;
 
+// Stage timing for VocalTest --diag-profile only: VS_PROFILE is defined for the test app, never for the plugin.
+#if VS_PROFILE
+ #include <chrono>
+ #define VS_STAGE(k, ...) do { const auto t0_ = std::chrono::steady_clock::now(); __VA_ARGS__; \
+                               profileNs[(size_t) (k)] += std::chrono::duration<double, std::nano> (std::chrono::steady_clock::now() - t0_).count(); } while (false)
+#else
+ #define VS_STAGE(k, ...) do { __VA_ARGS__; } while (false)
+#endif
+
 namespace
 {
 const StringArray kModes { "Mix (best quality)", "Track (low latency)" };
@@ -39,6 +48,14 @@ const std::vector<Preset>& presets()
     };
     return p;
 }
+
+// What presets (factory and your own) never set, the family rule since 1.3.6: Compare (listening), Input and
+// Output (levels for this recording and mix), Key, Scale and the note switches (the song).
+bool notInPresets (const String& id)
+{
+    return id == IDs::compare || id == IDs::inGain || id == IDs::outGain || id == IDs::key || id == IDs::scale
+        || (id.startsWith ("note") && id.length() > 4 && id.substring (4).containsOnly ("0123456789"));
+}
 } // namespace
 
 //==============================================================================
@@ -70,8 +87,8 @@ AudioProcessorValueTreeState::ParameterLayout VocalStudioAudioProcessor::createL
     };
     auto ch = [] (const char* id, const char* name, const StringArray& c, int def)
     { return std::make_unique<AudioParameterChoice> (ParameterID { id, 1 }, name, c, def); };
-    auto bo = [] (const String& id, const String& name, bool def)
-    { return std::make_unique<AudioParameterBool> (ParameterID { id, 1 }, name, def); };
+    auto bo = [] (const String& id, const String& name, bool def, int version = 1)
+    { return std::make_unique<AudioParameterBool> (ParameterID { id, version }, name, def); };
 
     l.add (ch (IDs::mode, "Mode", kModes, 0));
     l.add (fl (IDs::inGain, "Input", -24, 24, 0.1f, 0, "dB"));
@@ -117,6 +134,13 @@ AudioProcessorValueTreeState::ParameterLayout VocalStudioAudioProcessor::createL
     l.add (bo (IDs::compare, "Compare (A/B)", false));
     // added in 1.2.4 at the end of the list (hosts key automation by ID; the order is cosmetic)
     l.add (pct (IDs::consonant, "Consonant", 0, 2));
+    // added in 1.3.3: an ON switch per section (PITCH has had one from the start); on by default, so older
+    // projects sound the same
+    l.add (bo (IDs::cleanOn, "Clean", true, 3));
+    l.add (bo (IDs::toneOn, "Tone", true, 3));
+    l.add (bo (IDs::eqOn, "Tone EQ", true, 3));
+    l.add (bo (IDs::dynOn, "Dynamics", true, 3));
+    l.add (bo (IDs::spaceOn, "Space", true, 3));
     return l;
 }
 
@@ -131,13 +155,29 @@ VocalStudioAudioProcessor::VocalStudioAudioProcessor()
     // looked up once: building their names in processBlock would allocate on the audio thread
     for (int b = 0; b < vs::VocalEq::kBands; ++b) eqRaw[(size_t) b] = apvts.getRawParameterValue (IDs::eq (b));
     for (int pc = 0; pc < 12; ++pc) noteRaw[(size_t) pc] = apvts.getRawParameterValue (IDs::note (pc));
+    // what a preset holds (see notInPresets), to tell when it's been edited
+    for (auto* prm : getParameters())
+        if (auto* rp = dynamic_cast<RangedAudioParameter*> (prm))
+            if (! notInPresets (rp->getParameterID()))
+                snapshotParams.push_back (apvts.getRawParameterValue (rp->getParameterID()));
+    snapshot.assign (snapshotParams.size(), 0.0f);
+    captureSnapshot();
 }
 
 VocalStudioAudioProcessor::~VocalStudioAudioProcessor()
 {
-    cancelPendingUpdate();
     apvts.removeParameterListener (IDs::mode, this);
     apvts.removeParameterListener (IDs::pitchOn, this);
+    // A Linux plugin (LV2) has its own message thread, and the host may delete the plugin from another thread while
+    // a Mode change's deferred reconfigure runs there (1.3.10: it wrote into the freed plugin). Holding the message
+    // manager lock waits for a running reconfigure to finish and keeps a pending one from starting, as JUCE advises
+    // for an AsyncUpdater deleted off the message thread. On the message thread itself this costs nothing.
+    if (MessageManager::getInstanceWithoutCreating() != nullptr)
+    {
+        const MessageManagerLock mml;
+        cancelPendingUpdate();
+    }
+    else cancelPendingUpdate();
 }
 
 bool VocalStudioAudioProcessor::isBusesLayoutSupported (const BusesLayout& layouts) const
@@ -151,10 +191,16 @@ bool VocalStudioAudioProcessor::isBusesLayoutSupported (const BusesLayout& layou
 //==============================================================================
 void VocalStudioAudioProcessor::prepareToPlay (double sampleRate, int samplesPerBlock)
 {
+    // the same lock as reconfigureNow(): on Linux a plugin has its own message thread, so a mode change's deferred
+    // reconfigure can run while the host calls prepareToPlay on another thread (two configure() calls at once
+    // corrupted the heap in pluginval's parameter fuzzing, 1.3.10)
+    const ScopedLock sl (getCallbackLock());
     fs = sampleRate;
     maxBlock = kInternalBlock;
     juce::ignoreUnused (samplesPerBlock);
     mono.assign ((size_t) maxBlock, 0.0f);
+    preDenoise.assign ((size_t) maxBlock, 0.0f);
+    breathIn.assign ((size_t) maxBlock, 0.0f);
     wetL.assign ((size_t) maxBlock, 0.0f); wetR = wetL; dryL = wetL; dryR = wetL;
     for (auto* v : { &dryLTmp, &dryRTmp, &roomL, &roomR }) v->reserve ((size_t) maxBlock);   // assign() below never allocates
     paramCoef = vs::onePoleCoef (12.0, fs);
@@ -178,7 +224,11 @@ void VocalStudioAudioProcessor::configure()
     else dfnActive = false;
     rumble.prepare (fs);
     deplosive.prepare (fs, mixMode ? (int) std::lround (0.003 * fs) : 0);
-    pitch.prepare (fs, maxBlock, mixMode ? 60.0 : 100.0);
+    // Mix mode: pitch analysis hears the input before the denoiser and de-plosive, which delay the audio
+    // it corrects - its note decisions see that much further ahead, at no extra latency
+    const int lead = mixMode ? (dfnActive ? dfn.getLatency() : 0) + deplosive.getLatency() : 0;
+    pitch.prepare (fs, maxBlock, mixMode ? 60.0 : 100.0, 1100.0, lead);
+    pitchLead = lead > 0;
     pitchInChain = mixMode || pitchOn;
     if (fs != keyFs) { keyChroma.prepare (fs); keyFs = fs; }      // (a mode switch keeps what it has heard)
     spectral.prepare (fs, ! mixMode);
@@ -200,6 +250,9 @@ void VocalStudioAudioProcessor::configure()
     outGainG.snap (vs::dbToGain (p (IDs::outGain)));
     compareG.snap (p (IDs::compare) > 0.5f ? 1.0f : 0.0f);
     msIn = msOut = 0; longIn = longOut = -100; matchDb = 0;
+    // Breath hears the input before the stages that delay the audio (its look-ahead) and turns the audio
+    // down right after the spectral stage
+    breath.prepare (fs, latencyNow - limiter.getLatency());
     setLatencySamples (latencyNow);
     configDirty = false;
 }
@@ -241,20 +294,24 @@ void VocalStudioAudioProcessor::processBlock (AudioBuffer<float>& buffer, MidiBu
         if (auto pos = ph->getPosition())
             if (auto bpm = pos->getBpm()) lastBpm = jlimit (20.0, 400.0, *bpm);
 
-    // module settings (once per host block)
-    const float denoise = p (IDs::denoise) * 0.01f;
+    // module settings (once per host block). A section switched off works as if its knobs were at zero (they stay
+    // where they are), through the same smoothing as the knobs: no clicks, and the latency doesn't change.
+    const bool cleanOn = p (IDs::cleanOn) > 0.5f, toneOn = p (IDs::toneOn) > 0.5f, eqOn = p (IDs::eqOn) > 0.5f,
+               dynOn = p (IDs::dynOn) > 0.5f, spaceOn = p (IDs::spaceOn) > 0.5f;
+    auto amt = [this] (bool on, const char* id) { return on ? p (id) * 0.01f : 0.0f; };
+    const float denoise = amt (cleanOn, IDs::denoise);
     dfn.setAmount (denoise);
     vs::SpectralStage::Params sp;
     sp.noise = dfnActive ? 0.0f : denoise;
-    sp.deroom = p (IDs::deroom) * 0.01f;
-    sp.resonance = p (IDs::resonance) * 0.01f;
-    sp.smooth = p (IDs::smooth) * 0.01f;
-    sp.deess = p (IDs::deess) * 0.01f;
-    sp.breath = p (IDs::breath) * 0.01f;
+    sp.deroom = amt (cleanOn, IDs::deroom);
+    sp.resonance = amt (toneOn, IDs::resonance);
+    sp.smooth = amt (toneOn, IDs::smooth);
+    sp.deess = amt (toneOn, IDs::deess);
     spectral.setParams (sp);
-    rumble.setCutoff (p (IDs::rumble));
-    deplosive.setAmount (p (IDs::deplosive) * 0.01f);
-    deplosive.setConsonant (p (IDs::consonant) * 0.01f);
+    breath.setAmount (amt (toneOn, IDs::breath));
+    rumble.setCutoff (cleanOn ? p (IDs::rumble) : 20.0f);      // 20 Hz, its lowest setting, is its "off"
+    deplosive.setAmount (amt (cleanOn, IDs::deplosive));
+    deplosive.setConsonant (amt (toneOn, IDs::consonant));
 
     vs::PitchCorrector::Params pp;
     const bool pitchOn = p (IDs::pitchOn) > 0.5f;
@@ -271,18 +328,19 @@ void VocalStudioAudioProcessor::processBlock (AudioBuffer<float>& buffer, MidiBu
 
     std::array<float, vs::VocalEq::kBands> g {};
     for (int b = 0; b < vs::VocalEq::kBands; ++b) g[(size_t) b] = eqRaw[(size_t) b]->load();
-    eq.setGains (g, p (IDs::eqAmount) * 0.01f, p (IDs::air));
-    rider.setRange (p (IDs::rider));
-    comp.setAmount (p (IDs::comp) * 0.01f);
+    eq.setGains (g, amt (eqOn, IDs::eqAmount), toneOn ? p (IDs::air) : 0.0f);     // (Air is a TONE control)
+    rider.setRange (dynOn ? p (IDs::rider) : 0.0f);
+    comp.setAmount (amt (dynOn, IDs::comp));
 
-    const int rt = (int) p (IDs::revType);
+    // SPACE off: as the reverb set to OFF and the delay switched off (their tails ring out), doubler at 0
+    const int rt = spaceOn ? (int) p (IDs::revType) : 0;
     plate.setParams (0.25f, p (IDs::revDecay), p (IDs::revPreDelay), 7000.0f, 220.0f, p (IDs::revMix) * 0.01f, rt == 1, p (IDs::revDuck) * 0.01f);
     room.setParams (0.12f, p (IDs::revDecay) * 0.6f, p (IDs::revPreDelay) * 0.5f, 4500.0f, 180.0f, p (IDs::revMix) * 0.01f, rt == 2, p (IDs::revDuck) * 0.01f);
     const double beats = kNoteBeats[jlimit (0, 8, (int) p (IDs::dlyNote))];
     const float dlyMs = p (IDs::dlySync) > 0.5f ? (float) (60000.0 / lastBpm * beats) : p (IDs::dlyTime);
     delay.setParams (dlyMs, p (IDs::dlyFeedback) * 0.01f, 5500.0f, 0.08f, p (IDs::dlyDuck) * 0.01f,
-                     p (IDs::dlyWidth) * 0.01f, p (IDs::dlyMix) * 0.01f, p (IDs::dlyOn) > 0.5f, false);
-    doubler.setLevel (p (IDs::doubler) * 0.01f);
+                     p (IDs::dlyWidth) * 0.01f, p (IDs::dlyMix) * 0.01f, spaceOn && p (IDs::dlyOn) > 0.5f, false);
+    doubler.setLevel (amt (spaceOn, IDs::doubler));
 
     for (int pos = 0; pos < n; pos += maxBlock)
     {
@@ -318,39 +376,39 @@ void VocalStudioAudioProcessor::processChunk (float* const* io, int numIn, int n
     float* x = mono.data();
     // key detection hears the input before any cleanup (the speech-trained denoiser would take most of
     // a full mix away). Outside ANALYZE it forgets with a ~60 s time constant, so it follows the song.
-    keyChroma.push (x, n);
-    if (! spectral.isAnalyzing()) keyChroma.decay (std::exp (-(double) n / (60.0 * fs)));
-    if (dfnActive) dfn.process (x, n);
-    deplosive.process (x, n);
-    if (pitchInChain) pitch.process (x, n);
-    rumble.process (x, n);          // after pitch correction: also clears any DC its grains leave
-    spectral.process (x, n);
-    eq.process (x, n);
-    rider.process (x, n);
-    comp.process (x, n);
+    VS_STAGE (0, keyChroma.push (x, n); if (! spectral.isAnalyzing()) keyChroma.decay (std::exp (-(double) n / (60.0 * fs))));
+    if (pitchLead) std::copy (x, x + n, preDenoise.begin());
+    std::copy (x, x + n, breathIn.begin());
+    VS_STAGE (1, if (dfnActive) dfn.process (x, n));
+    VS_STAGE (2, deplosive.process (x, n));
+    VS_STAGE (3, if (pitchInChain) pitch.process (x, n, pitchLead ? preDenoise.data() : nullptr));
+    VS_STAGE (4, rumble.process (x, n));          // after pitch correction: also clears any DC its grains leave
+    VS_STAGE (5, spectral.process (x, n); breath.process (breathIn.data(), x, n));
+    VS_STAGE (6, eq.process (x, n));
+    VS_STAGE (7, rider.process (x, n); comp.process (x, n));
 
     // stereo: dry voice in the center, then doubler, delay and reverb around it
     for (int i = 0; i < n; ++i) { wetL[(size_t) i] = x[i]; wetR[(size_t) i] = x[i]; }
     float* oL = wetL.data();
     float* oR = wetR.data();
-    doubler.process (x, oL, oR, n);
-    delay.process (oL, oR, n);
+    VS_STAGE (8, doubler.process (x, oL, oR, n); delay.process (oL, oR, n));
     // plate and room each work on the same input; their tails are added
     std::vector<float>& tL = dryLTmp, & tR = dryRTmp;
-    tL.assign (oL, oL + n); tR.assign (oR, oR + n);
-    plate.process (oL, oR, n);
+    VS_STAGE (9,
     {
+        tL.assign (oL, oL + n); tR.assign (oR, oR + n);
+        plate.process (oL, oR, n);
         std::vector<float>& rL = roomL, & rR = roomR;
         rL.assign (tL.begin(), tL.end()); rR.assign (tR.begin(), tR.end());
         room.process (rL.data(), rR.data(), n);
         for (int i = 0; i < n; ++i) { oL[i] += rL[(size_t) i] - tL[(size_t) i]; oR[i] += rR[(size_t) i] - tR[(size_t) i]; }
-    }
+    });
     for (int i = 0; i < n; ++i)
     {
         const float go = outGainG.next (outGainT, paramCoef);
         oL[i] *= go; oR[i] *= go;
     }
-    limiter.process (oL, oR, n);
+    VS_STAGE (10, limiter.process (oL, oR, n));
 
     // output loudness, level-matched Compare, meters
     float peakOut = 0.0f;
@@ -385,6 +443,7 @@ void VocalStudioAudioProcessor::processChunk (float* const* io, int numIn, int n
     meters.deess.store (spectral.deessDb.load());
     meters.plosive.store (deplosive.grDb.load());
     meters.consonant.store (deplosive.consGrDb.load());
+    meters.breath.store (breath.grDb.load());
     meters.limiter.store (limiter.grDb.load());
 }
 
@@ -470,25 +529,163 @@ const String VocalStudioAudioProcessor::getProgramName (int index)
 
 void VocalStudioAudioProcessor::setCurrentProgram (int index)
 {
+    // Hosts (Cubase among them) re-send the current program number after loading a project. Re-applying it would
+    // reset every knob moved since, so that's ignored (since 1.3.5); the plugin's own menu uses loadFactoryPreset(),
+    // which always applies.
+    if (index == currentProgram) return;
+    loadFactoryPreset (index);
+}
+
+void VocalStudioAudioProcessor::loadFactoryPreset (int index)
+{
     if (! isPositiveAndBelow (index, (int) presets().size())) return;
     currentProgram = index;
-    // every parameter back to its default (EQ gains and notes included), then the preset's values
+    currentPresetIsUser = false;
+    // every parameter a preset holds back to its default (EQ gains included), then the preset's values
     for (auto* prm : getParameters())
         if (auto* r = dynamic_cast<RangedAudioParameter*> (prm))
-            if (r->getParameterID() != IDs::compare)
+            if (! notInPresets (r->getParameterID()))
                 r->setValueNotifyingHost (r->getDefaultValue());
     for (auto& [id, v] : presets()[(size_t) index].values)
         if (auto* prm = apvts.getParameter (id)) prm->setValueNotifyingHost (prm->convertTo0to1 ((float) v));
+    captureSnapshot();
     // tell the host which preset is now loaded (a preset picked in the plugin window would
     // otherwise leave the host showing the previous one)
     updateHostDisplay (AudioProcessorListener::ChangeDetails().withProgramChanged (true));
 }
 
+namespace { File presetFolderOverride; }
+static constexpr const char* kPresetExt = ".ovspreset";
+static constexpr const char* kPresetTag = "OpenVocalStudioPreset";
+
+File VocalStudioAudioProcessor::getUserPresetFolder()
+{
+    if (presetFolderOverride != File()) return presetFolderOverride;
+    return File::getSpecialLocation (File::userDocumentsDirectory).getChildFile (VS_PRODUCT_NAME).getChildFile ("Presets");
+}
+
+void VocalStudioAudioProcessor::setUserPresetFolderOverride (const File& folder) { presetFolderOverride = folder; }
+
+File VocalStudioAudioProcessor::presetFile (const String& name) const
+{
+    return getUserPresetFolder().getChildFile (File::createLegalFileName (name.trim()) + kPresetExt);
+}
+
+StringArray VocalStudioAudioProcessor::getUserPresetNames() const
+{
+    StringArray names;
+    for (const auto& f : getUserPresetFolder().findChildFiles (File::findFiles, false, String ("*") + kPresetExt))
+        names.add (f.getFileNameWithoutExtension());
+    names.sortNatural();
+    return names;
+}
+
+bool VocalStudioAudioProcessor::userPresetExists (const String& name) const { return presetFile (name).existsAsFile(); }
+
+bool VocalStudioAudioProcessor::saveUserPreset (const String& rawName)
+{
+    const auto name = File::createLegalFileName (rawName.trim());
+    if (name.isEmpty()) return false;
+    XmlElement xml (kPresetTag);
+    xml.setAttribute ("version", VS_VERSION);
+    xml.setAttribute ("name", name);
+    for (auto* prm : getParameters())
+        if (auto* rp = dynamic_cast<RangedAudioParameter*> (prm))
+            if (! notInPresets (rp->getParameterID()))
+            {
+                auto* e = xml.createNewChildElement ("PARAM");
+                e->setAttribute ("id", rp->getParameterID());
+                e->setAttribute ("value", (double) rp->convertFrom0to1 (rp->getValue()));
+            }
+    const auto file = presetFile (name);
+    if (! file.getParentDirectory().createDirectory().wasOk() || ! xml.writeTo (file)) return false;
+    userPresetName = name;
+    currentPresetIsUser = true;
+    captureSnapshot();
+    return true;
+}
+
+bool VocalStudioAudioProcessor::loadUserPreset (const String& name)
+{
+    auto xml = XmlDocument::parse (presetFile (name));
+    if (xml == nullptr || ! xml->hasTagName (kPresetTag)) return false;
+    for (auto* prm : getParameters())
+        if (auto* rp = dynamic_cast<RangedAudioParameter*> (prm))
+        {
+            const auto id = rp->getParameterID();
+            if (notInPresets (id)) continue;
+            float norm = rp->getDefaultValue();           // a parameter newer than the preset: its default
+            for (auto* e : xml->getChildWithTagNameIterator ("PARAM"))
+                if (e->getStringAttribute ("id") == id) norm = rp->convertTo0to1 ((float) e->getDoubleAttribute ("value"));
+            rp->setValueNotifyingHost (norm);
+        }
+    userPresetName = presetFile (name).getFileNameWithoutExtension();
+    currentPresetIsUser = true;
+    captureSnapshot();
+    return true;
+}
+
+bool VocalStudioAudioProcessor::deleteUserPreset (const String& name)
+{
+    const auto file = presetFile (name);
+    if (! file.existsAsFile()) return false;
+    const bool testing = presetFolderOverride != File();      // tests: don't fill the Recycle Bin
+    return testing ? file.deleteFile() : (file.moveToTrash() || file.deleteFile());
+}
+
+String VocalStudioAudioProcessor::getCurrentPresetName() { return currentPresetIsUser ? userPresetName : getProgramName (currentProgram); }
+
+void VocalStudioAudioProcessor::captureSnapshot()
+{
+    const SpinLock::ScopedLockType sl (snapshotLock);
+    for (size_t i = 0; i < snapshotParams.size(); ++i) snapshot[i] = snapshotParams[i]->load();
+}
+
+bool VocalStudioAudioProcessor::isPresetModified() const
+{
+    const SpinLock::ScopedLockType sl (snapshotLock);
+    for (size_t i = 0; i < snapshotParams.size(); ++i)
+        if (std::abs (snapshot[i] - snapshotParams[i]->load()) > 1.0e-4f * std::max (1.0f, std::abs (snapshot[i]))) return true;
+    return false;
+}
+
+namespace
+{
+// Each parameter's exact 0..1 position goes into the saved state too ("norm", since 1.3.3): APVTS saves the real
+// value, and a switch the host left between its steps (0.70 = ON) can't be told from 1.00 by that alone.
+void storeExactPositions (AudioProcessorValueTreeState& apvts, ValueTree& state)
+{
+    for (auto child : state)
+        if (auto* rp = apvts.getParameter (child.getProperty ("id").toString()))
+            child.setProperty ("norm", (double) rp->getValue(), nullptr);
+}
+
+// After replaceState: APVTS skips a parameter whose real value already matches (a switch the host left at 0.70
+// still reads ON), so put each one exactly where the state says - its saved 0..1 position while that still means the
+// saved value (sessions before 1.3.3 have none), else the value itself.
+void restoreExactPositions (AudioProcessorValueTreeState& apvts, const ValueTree& state)
+{
+    for (const auto& child : state)
+    {
+        auto* rp = apvts.getParameter (child.getProperty ("id").toString());
+        if (rp == nullptr || ! child.hasProperty ("value")) continue;
+        const float value = child.getProperty ("value");
+        const double norm = child.getProperty ("norm", -1.0);
+        const bool normFits = norm >= 0.0 && norm <= 1.0
+                              && std::abs (rp->convertFrom0to1 ((float) norm) - value) <= 1.0e-3f * jmax (1.0f, std::abs (value));
+        const float target = normFits ? (float) norm : rp->convertTo0to1 (value);
+        if (! exactlyEqual (rp->getValue(), target)) rp->setValueNotifyingHost (target);
+    }
+}
+} // namespace
+
 void VocalStudioAudioProcessor::getStateInformation (MemoryBlock& destData)
 {
     auto state = apvts.copyState();
+    storeExactPositions (apvts, state);
     state.setProperty ("version", VS_VERSION, nullptr);
     state.setProperty ("program", currentProgram, nullptr);
+    state.setProperty ("userPreset", currentPresetIsUser ? userPresetName : String(), nullptr);
     state.setProperty ("editorW", editorWidth, nullptr);
     state.setProperty ("editorH", editorHeight, nullptr);
     if (auto xml = state.createXml()) copyXmlToBinary (*xml, destData);
@@ -500,10 +697,19 @@ void VocalStudioAudioProcessor::setStateInformation (const void* data, int sizeI
         if (xml->hasTagName (apvts.state.getType()))
         {
             auto t = ValueTree::fromXml (*xml);
-            currentProgram = t.getProperty ("program", 0);
+            currentProgram = jlimit (0, getNumPrograms() - 1, (int) t.getProperty ("program", 0));
+            userPresetName = t.getProperty ("userPreset", String()).toString();
+            currentPresetIsUser = userPresetName.isNotEmpty();
             editorWidth = t.getProperty ("editorW", 0);
             editorHeight = t.getProperty ("editorH", 0);
             apvts.replaceState (t);
+            restoreExactPositions (apvts, t);
+            // a project from before 1.3.3 has no section switches: all on, as it was made (replaceState leaves a
+            // parameter the state doesn't mention as it was, which could be a section switched off here)
+            for (auto* id : { IDs::cleanOn, IDs::toneOn, IDs::eqOn, IDs::dynOn, IDs::spaceOn })
+                if (! t.getChildWithProperty ("id", String (id)).isValid())
+                    if (auto* rp = apvts.getParameter (id)) rp->setValueNotifyingHost (1.0f);
+            captureSnapshot();
             configDirty = true;
             triggerAsyncUpdate();
         }

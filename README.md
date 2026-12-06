@@ -1,4 +1,4 @@
-# Open Vocal Studio 1.3.2 (VST3 + standalone)
+# Open Vocal Studio 1.3.11 (VST3 + standalone)
 
 A complete lead-vocal channel for Windows in one plugin. It cleans up the recording (noise, room, plosives), corrects the pitch naturally, tames resonances, sibilance and harshness, sets the tone, controls the dynamics and adds a plate or room reverb and a short delay synced to your DAW. A Linux beta is also available (see [Linux (beta)](#linux-beta)).
 
@@ -52,6 +52,28 @@ sudo apt install build-essential cmake ninja-build pkg-config libasound2-dev lib
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release && cmake --build build
 sh Tools/package-linux.sh    # optional: makes the zip in dist/
 ```
+
+## What's new in 1.3.11
+
+- **Your own presets.** **Save** and **Delete** next to the preset box keep your own sounds under **My Presets**, shared by the app and the plugin (see [Presets](#presets)). "(edited)" shows when knobs have moved since a preset was loaded.
+- **Presets hold the sound, not the song.** Factory presets and your own no longer change **Input**, **Output**, **Key**, **Scale**, the note buttons or **PROCESSED | ORIGINAL**. Picking a preset used to reset the key to C chromatic.
+- **An ON switch on every section** (CLEAN, PITCH, TONE, TONE EQ, DYNAMICS, SPACE), to hear what each one does. Off sounds exactly like its knobs at zero, with the same latency and no clicks; the settings are kept, and the section is dimmed. Projects from before 1.3.11 open with every section on. **Flat** in TONE EQ is now called **Reset EQ**.
+- **More natural pitch correction:**
+  - in Mix mode the corrector judges each note from the input before the denoiser, which lets it look about 77 ms ahead (was 35 ms); the latency is unchanged;
+  - a voice sitting near the halfway point between two allowed notes is corrected gently instead of being pushed to one of them, and a voice already on another allowed note is left there;
+  - in fast legato passages, the moments between two notes stay as sung.
+
+  On a real vocal (316 notes, Mix mode, Chromatic), notes that ended further from their pitch than they were sung went from 47 to 12, and notes within 20 cents from 74 % to 80 %.
+- **Clearer pitch display:** PITCH's title row says what it corrects to ("Corrects to C Major: ..." or "Corrects to all 12 notes (Chromatic)"); Key is dimmed with Chromatic, which doesn't use it; note buttons outside the Scale are dimmed, because they're not used; the detected key reads "Heard: ...".
+- **Breath works on real recordings.** It did almost nothing before: its detector turned away most real breaths. It now listens to the raw input (in Mix mode about 165 ms ahead, so a whole breath is caught from its first moment), tells breath from voice by how periodic the sound is, compares it with the voice's own level, and turns breaths down by up to 20 dB. A new **B** meter in DYNAMICS shows it working. In Track mode it can only catch a breath after about 100 ms.
+- **De-ess works on real vocals.** Its threshold sat at the voice's loudest level, where real esses never reach, so it hardly ever acted. It now starts about 40 dB below that level, which is where sibilance actually sits.
+- **De-room no longer warbles at high settings.** It compares room and voice over a third of an octave, with smoother gain changes. 100 % now does about what 80 % did.
+- **Resonance is more selective.** It works from 1.2 kHz up, only on narrow peaks that ring for at least 80-160 ms (a vowel's formants move on sooner), at most 8 dB. At 100 % it no longer dulls a clean voice.
+- **Settings come back exactly.** Some hosts (and pluginval's tests) could leave a switch slightly off its step, such as Pitch Correction, a note button, DELAY or SYNC; reopening a project could then miss restoring it. Each control's exact position is now saved too, and older projects load as before.
+- **Linux:** the standalone app file is now called `OpenVocalStudio` (no spaces).
+- **Linux crash fixed:** switching Mix / Track mode or pitch correction while the DAW restarted its audio (a new sample rate or buffer size, a device restart, loading a project) could run the plugin's setup twice at once and crash the DAW, and so could removing the plugin (or closing the project) just after such a switch. Found with pluginval while testing this release; Windows wasn't affected.
+- **Tests:** VocalTest gains checks for the section switches, setup during a Mode change on two threads (the Linux crash above), pitch targets (Key, Scale and the note buttons at 44.1, 48 and 96 kHz), Breath, De-ess at real levels, De-room's warble and Resonance, plus tools that measure the pitch correction and every control on a recording (`--diag-pitchfile`, `--diag-controls`, `--diag-breathfile`).
+- Your projects load as before (with every section on). Breath, De-ess, De-room and Resonance sound different at the same settings, so check vocals mixed with them.
 
 ## What's new in 1.3.2
 
@@ -216,6 +238,22 @@ After a THE_LAB measurement of 1.0.0, these were fixed:
 
 **By design:** Open Vocal Studio processes the voice in mono. A stereo input is summed, so a left-only input also comes out on the right, which THE_LAB reports as channel leakage. The doubler, delay and reverb are stereo around the mono voice.
 
+## Presets
+
+**Factory presets:** Natural Polish (the default), Pop Lead, Intimate Ballad, Rock Lead, Spoken Word and Tracking (Low Latency).
+
+**Your own presets:** **Save** (next to the preset box) names the current sound and keeps it under **My Presets**; if the name exists, the button changes to **Replace**. **Delete** removes one of yours (click twice; it goes to the Recycle Bin). "(edited)" after the name means knobs have moved since it was loaded; pick it again to go back. Your presets are `.ovspreset` files in `Documents\Open Vocal Studio\Presets` (`~/Documents/Open Vocal Studio/Presets` on Linux), shared by the app and the plugin; an open window picks up presets saved elsewhere within about 2 seconds. Copy the folder to move them to another computer. Your DAW's program list shows the factory presets; your own are in the plugin's preset box, and a project remembers which one it uses.
+
+**What a preset saves:** the sound. Every knob and switch in CLEAN, PITCH, TONE, TONE EQ, DYNAMICS and SPACE, including the sections' ON switches, the tone EQ curve, and Mix / Track mode (the Tracking preset switches to Track).
+
+**What a preset leaves alone** (factory presets and your own), because it belongs to your recording, your mix or your song rather than the sound:
+
+- **PROCESSED | ORIGINAL**: a listening aid.
+- **Input** and **Output**: the levels for this recording and this mix.
+- **Key**, **Scale** and the **note buttons**: the song's key (ANALYZE and **Use Detected** set them).
+
+(Before 1.3.11, presets also set Input, Output, Key, Scale and the note buttons; picking one reset the key to C chromatic.)
+
 ## Two modes
 
 | Mode | Latency (48 kHz) | Use it for |
@@ -229,7 +267,9 @@ Cubase and other DAWs compensate plugin latency on playback, so in Mix mode ever
 
 The vocal is processed in mono (a voice is a mono source); the doubler, delay and reverb are stereo around it.
 
-**Input → Rumble filter → Denoise → De-plosive + Consonant → Pitch → [Spectral stage: De-room, Resonance, Smooth, De-ess, Breath] → Tone EQ + Air → Rider → Compressor → Doubler / Delay / Reverb → Output → True-peak limiter (−1 dBTP)**
+Each section (CLEAN, PITCH, TONE, TONE EQ, DYNAMICS, SPACE) has an **ON** switch. Off sounds exactly like its knobs at zero, with the same latency and no clicks; its controls are dimmed but keep their settings, and can be set in advance. Input and Output aren't switched.
+
+**Input → Denoise → De-plosive + Consonant → Pitch → Rumble filter → [Spectral stage: De-room, Resonance, Smooth, De-ess] → Breath → Tone EQ + Air → Rider → Compressor → Doubler / Delay / Reverb → Output → True-peak limiter (−1 dBTP)**
 
 ### CLEAN
 
@@ -237,7 +277,7 @@ The vocal is processed in mono (a voice is a mono source); the doubler, delay an
   - In Mix mode it uses **DeepFilterNet3**, a neural network trained to separate a voice from noise. Open Vocal Studio runs it with its own streaming engine: about 0.36 ms of work per 10 ms frame (under 4% of one CPU core). It adds 40 ms of latency, never allocates memory, and gives the same result every time.
   - A **voice guard** stops it from thinning long, steady sung notes. A frame that is clearly a voice (far above the noise floor, or tonal) can lose only 2-3 dB; gaps and noise get the full cleanup.
   - In Track mode (or if the neural engine can't load) it uses a classic spectral denoiser (minimum statistics with a Wiener gain), with the same voice guard.
-- **De-room**: pulls back room reflections and reverb recorded with the voice (late-reverberation suppression).
+- **De-room**: pulls back room reflections and reverb recorded with the voice (late-reverberation suppression). It compares the room's estimated level with the voice over a third of an octave and changes its gains smoothly, so even 100 % doesn't warble on vibrato.
 - **De-plosive**: detects low-frequency bursts (P, B) and applies a dynamic low shelf only during them. At rest it's exactly flat. In Mix mode a 3 ms look-ahead catches the start of the burst.
 - **Rumble Cut**: 24 dB/oct high-pass, 20–300 Hz (default 80 Hz).
 - **Input**: gain before everything.
@@ -249,8 +289,9 @@ Natural pitch correction: it corrects the **center** of each note and leaves how
 - **Pitch tracking:** YIN at about 12 kHz, refined at the full sample rate, so it's sub-cent accurate up to high notes. It works on a high-passed copy of the input, so low-frequency noise can't pull it sharp. A reading that jumps away for a frame or two (an octave slip in noise or breath) is ignored.
 - **Note center:** a slow average of the sung pitch is pulled toward the nearest allowed note. Vibrato, scoops and expressive bends stay exactly as sung.
 - **Notes:** each note starts after silence, at a jump, or (legato) where a glide settles on a new pitch; its center starts there instead of drifting over from the previous note. The first 60 ms of a note stay as sung (scoops are natural).
+- **In between notes:** a voice near the halfway point between two allowed notes is corrected less and less toward the midpoint, instead of being pushed to one of them; a voice clearly on another allowed note is left there; and in a fast legato passage, the moments between two notes stay as sung.
 - **Slides** (pitch moving faster than about 4 semitones/s) fade the correction out, so glides between notes sound natural.
-- **Timing:** each correction is worked out with the next 20–40 ms of the same note (the time the grain placement needs anyway), so the center doesn't lag behind the voice.
+- **Timing:** each correction is worked out with what follows in the same note, so the center doesn't lag behind the voice. In Track mode that is the next 20 ms (the time the grain placement needs anyway). In Mix mode the corrector listens to the input before the denoiser, which already delays the voice, so it looks about 77 ms ahead at no extra latency.
 - **Shifting:** TD-PSOLA. It shifts the pitch without moving the formants, so the voice keeps its character, with sub-sample grain placement. With Strength at 0 the corrector is bit-transparent. On a sung voice, its result is as clean as a perfect re-synthesis at the new pitch.
 
 The controls:
@@ -261,23 +302,26 @@ The controls:
 - **Key / Scale**: choose from Chromatic, Major, Minor, Harmonic Minor, Melodic Minor, Major and Minor Pentatonic, Blues, Dorian and Mixolydian. **ANALYZE** or **Use Detected** sets them from the key detector:
   - it reads the input's spectrum (harmonic pitch-class profile, tuning estimated), or the sung notes when it hears a solo voice;
   - it matches that against Temperley's key profiles;
-  - the detected key and how sure it is are shown next to **Use Detected**, which copies the key once and is greyed out until a key is clear enough;
+  - the detected key and how sure it is ("Heard: C major (80% sure)") are shown next to **Use Detected**, which copies the key once and is greyed out until a key is clear enough; pitch correction uses only Key and Scale, never the heard key directly;
   - outside ANALYZE it follows roughly the last minute of music.
-- **Note buttons**: turn a note off to keep the correction away from it.
+
+  Chromatic corrects to all 12 notes and doesn't use Key, so Key is dimmed then.
+- **Note buttons**: turn a note off to keep the correction away from it. Notes outside the Scale are dimmed, because they aren't used.
+- **Corrects to**: PITCH's title row says which notes it pulls toward ("Corrects to C Major: ..." or "Corrects to all 12 notes (Chromatic)").
 - **Readout**: the current note and how many cents are being corrected.
 
 ### TONE
 
-- **Resonance**: finds narrow regions that ring above the voice's own usual shape and turns them down only while they ring. The voice's steady formants are left alone, and so are its harmonics (the analysis is smoothed across frequency).
+- **Resonance**: finds narrow regions above 1.2 kHz that ring well above the voice's own usual shape and turns them down only while they ring, by at most 8 dB. A peak has to last 80–160 ms first: a vowel's formants move on sooner, so they're left alone, and so are the harmonics (the analysis is smoothed across frequency).
 - **Smooth**: softens a harsh 2–5 kHz edge when it pokes out relative to the rest of the voice.
-- **De-ess**: reduces only the sibilant band (above about 4.5 kHz) when an S is louder than the voice's usual level. The rest of the voice isn't dulled.
+- **De-ess**: reduces only the sibilant band (above about 4.5 kHz) when an S rises above a threshold that follows the voice's level (real esses sit about 30–40 dB below the loudest sung frames; higher settings reach lower). The rest of the voice isn't dulled.
 - **Consonant**: softens the click of hard consonants (K, T, hard C). It reacts to a short burst in the 1.8–9 kHz band that rises suddenly and carries most of the sound at that moment, and dips around 3.5 kHz for just that moment. A vowel's onset doesn't qualify, and a held S only at its very start (De-ess handles the rest). At 0 % (the default) it's exactly flat.
-- **Breath**: turns down long, quiet, noise-like breaths between phrases.
+- **Breath**: turns down breaths between phrases, by up to 20 dB. It listens to the raw input: a breath is sound without a pitch period, below the voice's own level (learned from sung frames) and above the background. Higher settings turn breaths down further and also catch louder ones. In Mix mode it hears about 165 ms ahead, so a whole breath is turned down from its first moment; in Track mode it can only catch a breath after about 100 ms.
 - **Air**: high shelf above 12 kHz.
 
 ### TONE EQ
 
-Nine bands an octave apart (63 Hz to 8 kHz, plus a 12.5 kHz shelf). **ANALYZE** measures the long-term spectrum of the voice and fits the bands toward a reference curve for a finished lead vocal. The match is 80% of the difference, at most ±6 dB per band, and it never boosts the deep lows. You can edit the bands afterwards. **EQ Amount** scales them; **Flat** resets them. The display shows the EQ curve, with the live reduction of the spectral stage shaded underneath.
+Nine bands an octave apart (63 Hz to 8 kHz, plus a 12.5 kHz shelf). **ANALYZE** measures the long-term spectrum of the voice and fits the bands toward a reference curve for a finished lead vocal. The match is 80% of the difference, at most ±6 dB per band, and it never boosts the deep lows. You can edit the bands afterwards. **EQ Amount** scales them; **Reset EQ** sets them all back to 0 dB. The display shows the EQ curve, with the live reduction of the spectral stage shaded underneath.
 
 ### DYNAMICS
 
@@ -287,7 +331,7 @@ Nine bands an octave apart (63 Hz to 8 kHz, plus a 12.5 kHz shelf). **ANALYZE** 
   - Program-dependent release: short peaks recover fast, sustained compression slowly.
   - Automatic make-up gain.
 
-The meters show the rider's gain, the compressor's reduction, de-essing (S), de-plosive (P) and Consonant (K).
+The meters show the rider's gain, the compressor's reduction, de-essing (S), de-plosive (P), Consonant (K) and Breath (B).
 
 ### SPACE
 
@@ -331,7 +375,11 @@ Measured results are in [Reports/measurements.md](Reports/measurements.md). Run 
   - no NaN or Inf values.
 - **Each processor:**
   - pitch correction lands off notes within about 1 cent;
-  - the de-esser takes 7.5 dB off sibilance and leaves the vowels alone;
+  - the de-esser takes 7.5 dB off sibilance and leaves the vowels alone, also with esses at real levels (far below the vowels);
+  - Breath turns down breaths between phrases and leaves the singing alone, in both modes;
+  - De-room doesn't warble on a vibrato note in a reverberant room, and Resonance turns down a lasting ring while leaving a clean voice alone;
+  - each section's ON switch: off is bit-identical to its knobs at zero, with the same latency and no clicks;
+  - Key, Scale and the note buttons send each note to the nearest allowed note, in both modes at 44.1, 48 and 96 kHz;
   - the de-plosive takes 10 dB off a thump;
   - Consonant takes 6–8 dB off the burst of a K and leaves the vowels within 0.3 dB;
   - the denoisers raise the SNR on real speech;
@@ -354,6 +402,7 @@ Measured results are in [Reports/measurements.md](Reports/measurements.md). Run 
   - a slow drift is followed without a large overshoot.
 
   `--diag-natural` and `--diag-defaults` have the full measurements, and `--diag-labtone` renders THE_LAB's distortion tones.
+- **On your own recordings:** `--diag-pitchfile <file> [--key K --scale S --track]` lists every note before and after pitch correction and saves the corrected WAV; `--diag-controls <file> [--only Name]` measures what each control does to the recording; `--diag-breathfile <file>` lists the breaths it finds.
 - **File player (standalone):** a played file gives exactly the same output as the same audio through the input; Save Processed matches live processing sample for sample with the latency taken out; a 44.1 kHz file plays at the right pitch and level at 48 kHz. `VocalTest.exe --diag-load <files>` opens files with the app's loader (WAV, AIFF and FLAC load bit-exact).
 - **Recall and CPU:** state recall and the CPU cost per mode.
 

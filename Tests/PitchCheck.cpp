@@ -72,8 +72,10 @@ int main()
 
     for (double fs : { 44100.0, 48000.0, 96000.0 })
     {
-        // notes sung 40 cents sharp / 30 flat, with vibrato; noise between them
-        auto v = voice (fs, { { 0.2, 1.4, 57.4 }, { 1.8, 1.2, 61.7 }, { 3.2, 1.5, 64.4 } }, 5.0, 30.0, 2.5);
+        // notes sung 30 cents sharp / 30 flat, with vibrato; noise between them. (Until 1.3.10 the sharp notes were
+        // 40 cents off: with this vibrato they swing past the midpoint to the next note, where the corrector eases off
+        // by design since 1.3.4, so they no longer end within 6 cents.)
+        auto v = voice (fs, { { 0.2, 1.4, 57.3 }, { 1.8, 1.2, 61.7 }, { 3.2, 1.5, 64.3 } }, 5.0, 30.0, 2.5);
         auto nz = noise (fs, 5.0, 0.001, 5);
         for (size_t i = 0; i < v.size(); ++i) v[i] += nz[i];
 

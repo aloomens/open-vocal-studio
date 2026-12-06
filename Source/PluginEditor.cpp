@@ -337,6 +337,11 @@ VocalStudioAudioProcessorEditor::VocalStudioAudioProcessorEditor (VocalStudioAud
     : AudioProcessorEditor (&p), proc (p),
       mode (p.apvts, IDs::mode, ""),
       compare (p.apvts, IDs::compare, StringArray { "PROCESSED", "ORIGINAL" }, Array<Colour> { ui::col::good, ui::col::dyn }),
+      cleanOn (p.apvts, IDs::cleanOn, "ON", ui::col::accent),
+      toneOn (p.apvts, IDs::toneOn, "ON", ui::col::accent),
+      eqOn (p.apvts, IDs::eqOn, "ON", ui::col::accent),
+      dynOn (p.apvts, IDs::dynOn, "ON", ui::col::dyn),
+      spaceOn (p.apvts, IDs::spaceOn, "ON", ui::col::space),
       denoise (p.apvts, IDs::denoise, "Denoise"),
       deroom (p.apvts, IDs::deroom, "De-room"),
       deplosive (p.apvts, IDs::deplosive, "De-plosive"),
@@ -380,10 +385,11 @@ VocalStudioAudioProcessorEditor::VocalStudioAudioProcessorEditor (VocalStudioAud
     for (Component* c : std::initializer_list<Component*> {
              &mode, &compare, &denoise, &deroom, &deplosive, &rumble, &inGain, &pitchOn, &strength, &speed, &tolerance,
              &key, &scale, &resonance, &smooth, &deess, &breath, &consonant, &eqDisplay, &eqAmount, &air, &rider, &compAmt,
-             &riderMeter, &compMeter, &deessMeter, &plosiveMeter, &consonantMeter, &outGain, &inMeter, &outMeter, &limMeter,
+             &riderMeter, &compMeter, &deessMeter, &plosiveMeter, &consonantMeter, &breathMeter, &outGain, &inMeter, &outMeter, &limMeter,
              &revType, &revMix, &revDecay, &revPreDelay, &revDuck, &dlyOn, &dlySync, &dlyTime, &dlyNote,
              &dlyFeedback, &dlyMix, &dlyDuck, &dlyWidth, &doubler, &presetBox, &analyzeButton, &statusLabel,
-             &infoLabel, &useKeyButton, &detectedLabel, &pitchReadout, &eqFlatButton })
+             &infoLabel, &useKeyButton, &detectedLabel, &pitchReadout, &pitchTargets, &eqResetButton,
+             &cleanOn, &toneOn, &eqOn, &dynOn, &spaceOn })
         body.addAndMakeVisible (c);
 
     // tooltips: what each control does, in a sentence
@@ -398,7 +404,7 @@ VocalStudioAudioProcessorEditor::VocalStudioAudioProcessorEditor (VocalStudioAud
     tip (resonance, "Finds narrow ringing or harsh resonances and turns them down while they ring.");
     tip (smooth, "Softens a harsh 2-5 kHz edge when it pokes out.");
     tip (deess, "Turns down sibilance (S, SH, T) without dulling the rest of the voice.");
-    tip (breath, "Turns down breaths between phrases.");
+    tip (breath, "Turns down breaths between phrases; higher settings turn them down further and also catch louder breaths. The B meter shows it working.");
     tip (consonant, "Softens the click of hard consonants (K, T, hard C) for just that moment. Vowels and sibilance are left to the other controls.");
     tip (eqAmount, "How much of the tone EQ is applied. ANALYZE sets the EQ bands to match a polished vocal curve.");
     tip (air, "High shelf above 12 kHz for openness.");
@@ -409,15 +415,78 @@ VocalStudioAudioProcessorEditor::VocalStudioAudioProcessorEditor (VocalStudioAud
         const char* revTips[] = { "No reverb.", "Plate: bright and dense, no early reflections.", "Room: shorter and darker, with early reflections." };
         for (size_t i = 0; i < revType.buttons.size() && i < 3; ++i) revType.buttons[i]->setTooltip (revTips[i]);
     }
+    // section ON switches: off = as if the section's knobs were at zero, which stay where they are
+    cleanOn.button.setTooltip ("Turns CLEAN on or off (Denoise, De-room, De-plosive, Rumble Cut; Input stays); the settings are kept.");
+    pitchOn.button.setTooltip ("Turns pitch correction on or off; the settings are kept.");
+    toneOn.button.setTooltip ("Turns TONE on or off (Resonance, Smooth, De-ess, Consonant, Breath, Air); the settings are kept.");
+    eqOn.button.setTooltip ("Turns the tone EQ on or off to compare with and without it; the curve is kept.");
+    dynOn.button.setTooltip ("Turns DYNAMICS on or off (Rider, Compress); the settings are kept.");
+    spaceOn.button.setTooltip ("Turns SPACE on or off (reverb, delay, doubler; their tails ring out); the settings are kept.");
+    dlyOn.button.setTooltip ("Turns the delay on or off.");
+    dlySync.button.setTooltip ("Locks the delay to the song's tempo, set as a note value.");
+    eqResetButton.setTooltip ("Sets all EQ bands back to 0 dB, to start the curve over.");
     analyzeButton.setTooltip ("Play 10-30 seconds of the vocal, then click again: sets the tone EQ and detects the key.");
     compare.buttons[0]->setTooltip ("You hear Open Vocal Studio's processing.");
     compare.buttons[1]->setTooltip ("You hear the untouched input (the original), level-matched to the processed sound, to judge the processing honestly.");
     mode.box.setTooltip ("Mix: highest quality (about 170 ms latency, compensated by the DAW). Track: low latency for recording.");
 
-    // presets
-    for (int i = 0; i < proc.getNumPrograms(); ++i) presetBox.addItem (proc.getProgramName (i), i + 1);
-    presetBox.setSelectedId (proc.getCurrentProgram() + 1, dontSendNotification);
-    presetBox.onChange = [this] { proc.setCurrentProgram (presetBox.getSelectedId() - 1); };
+    // presets: the factory list and "My Presets"; Save opens a name bar in its place, Delete asks once more
+    presetBox.setTextWhenNothingSelected ("Presets");
+    presetBox.setTooltip ("Factory presets and your own (in Documents, Open Vocal Studio, Presets).");
+    presetBox.onChange = [this]
+    {
+        const int id = presetBox.getSelectedId();
+        if (id <= 0) return;
+        if (id >= kUserIdBase)
+        {
+            const auto name = userPresetNames[id - kUserIdBase];
+            if (! proc.loadUserPreset (name)) setStatus ("Couldn't load \"" + name + "\".", ui::col::hot);
+        }
+        else proc.loadFactoryPreset (id - 1);
+        deleteArmTicks = 0;
+        presetDelete.setButtonText ("Delete");
+        updatePresetDisplay();
+    };
+    for (auto* b : { &presetSave, &presetDelete, &confirmSaveButton, &cancelSaveButton })
+        body.addChildComponent (b);
+    presetSave.setVisible (true);
+    presetDelete.setVisible (true);
+    confirmSaveButton.setColour (TextButton::buttonColourId, ui::col::accent);
+    confirmSaveButton.setColour (TextButton::textColourOffId, Colours::black);
+    presetSave.setTooltip ("Save the current sound as one of your own presets.");
+    presetDelete.setTooltip ("Delete this preset of yours (it goes to the Recycle Bin).");
+    presetSave.onClick = [this] { showSaveBar (true); };
+    cancelSaveButton.onClick = [this] { showSaveBar (false); };
+    confirmSaveButton.onClick = [this] { commitSave(); };
+    presetDelete.onClick = [this]
+    {
+        if (! proc.isCurrentPresetUser()) return;
+        const auto name = proc.getCurrentPresetName();
+        if (deleteArmTicks <= 0)
+        {
+            deleteArmTicks = 120;      // 4 s to confirm
+            presetDelete.setButtonText ("Sure?");
+            setStatus ("Click \"Sure?\" to delete \"" + name + "\".", ui::col::accent, 4);
+            return;
+        }
+        deleteArmTicks = 0;
+        presetDelete.setButtonText ("Delete");
+        if (proc.deleteUserPreset (name)) setStatus ("Deleted \"" + name + "\" (it's in the Recycle Bin).", ui::col::dim);
+        else setStatus ("Couldn't delete \"" + name + "\".", ui::col::hot);
+        refreshPresetBox();
+    };
+    nameEditor.setColour (TextEditor::backgroundColourId, ui::col::knob);
+    nameEditor.setColour (TextEditor::textColourId, ui::col::text);
+    nameEditor.setColour (TextEditor::outlineColourId, ui::col::accent);
+    nameEditor.setColour (TextEditor::focusedOutlineColourId, ui::col::accent);
+    nameEditor.setFont (FontOptions (14.0f));
+    nameEditor.setTextToShowWhenEmpty ("Name your preset", ui::col::dim);
+    nameEditor.setInputRestrictions (60);
+    nameEditor.onReturnKey = [this] { commitSave(); };
+    nameEditor.onEscapeKey = [this] { showSaveBar (false); };
+    nameEditor.onTextChange = [this] { overwriteArmed = false; confirmSaveButton.setButtonText ("Save"); };
+    body.addChildComponent (nameEditor);
+    refreshPresetBox();
 
     analyzeButton.setClickingTogglesState (true);
     analyzeButton.onClick = [this]
@@ -437,7 +506,7 @@ VocalStudioAudioProcessorEditor::VocalStudioAudioProcessorEditor (VocalStudioAud
     };
     useKeyButton.setTooltip ("Copies the detected key into Key and Scale (once). Available when a key has been detected.");
     if (fileUi) setUpFileStrip();
-    eqFlatButton.onClick = [this]
+    eqResetButton.onClick = [this]
     {
         for (int b = 0; b < vs::VocalEq::kBands; ++b)
             if (auto* prm = proc.apvts.getParameter (IDs::eq (b))) prm->setValueNotifyingHost (prm->convertTo0to1 (0.0f));
@@ -451,7 +520,7 @@ VocalStudioAudioProcessorEditor::VocalStudioAudioProcessorEditor (VocalStudioAud
         const bool black = pc == 1 || pc == 3 || pc == 6 || pc == 8 || pc == 10;
         b->setColour (TextButton::buttonColourId, black ? Colour (0xff1b1c20) : ui::col::knob.brighter (0.1f));
         b->setColour (TextButton::buttonOnColourId, ui::col::pitch.withAlpha (black ? 0.7f : 0.9f));
-        b->setTooltip ("Allow this note (turn off to keep correction away from it)");
+        b->setTooltip ("Allow this note (turn off to keep correction away from it). Dimmed: not in the chosen Scale, so not used.");
         body.addAndMakeVisible (*b);
         noteAttach[(size_t) pc] = std::make_unique<AudioProcessorValueTreeState::ButtonAttachment> (proc.apvts, IDs::note (pc), *b);
         noteButtons[(size_t) pc] = std::move (b);
@@ -475,11 +544,15 @@ VocalStudioAudioProcessorEditor::VocalStudioAudioProcessorEditor (VocalStudioAud
         body.addAndMakeVisible (l);
     }
 
-    for (auto* l : { &statusLabel, &infoLabel, &detectedLabel })
+    for (auto* l : { &statusLabel, &infoLabel, &detectedLabel, &pitchTargets })
     {
         l->setFont (FontOptions (12.5f));
         l->setColour (Label::textColourId, ui::col::dim);
     }
+    pitchTargets.setTooltip ("The notes pitch correction pulls toward: set by Key, Scale and the note buttons.");
+    detectedLabel.setTooltip ("The key heard in the input. Pitch correction uses Key and Scale; Use Detected copies this key there.");
+    key.box.setTooltip ("The key of the Scale. Not used with Chromatic, which corrects to every note.");
+    scale.box.setTooltip ("Chromatic corrects to the nearest of all 12 notes; a scale corrects only to its notes.");
     statusLabel.setJustificationType (Justification::centredRight);
     infoLabel.setJustificationType (Justification::centredRight);
     pitchReadout.setFont (FontOptions (22.0f, Font::bold));
@@ -592,14 +665,19 @@ void VocalStudioAudioProcessorEditor::layoutBody()
     sections.clear();
     auto sec = [this] (const char* t, Rectangle<int> r, Colour c) { sections.push_back ({ t, r, c }); return r; };
 
-    // header
-    const int tx = 20 + titleWidth() + 16;
-    presetBox.setBounds (tx, 14, 160, 28);
-    mode.setBounds (tx + 166, 14, 156, 28);
-    analyzeButton.setBounds (tx + 328, 14, 90, 28);
-    compare.setBounds (tx + 424, 14, 184, 28);       // PROCESSED | ORIGINAL
-    statusLabel.setBounds (tx + 616, 6, kBaseW - 12 - (tx + 616), 22);
-    infoLabel.setBounds (tx + 616, 28, kBaseW - 12 - (tx + 616), 20);
+    // header: title, presets (Save, Delete), Mode, ANALYZE, PROCESSED | ORIGINAL; status on the right
+    const int tx = 20 + titleWidth() + 14;
+    presetBox.setBounds (tx, 14, 150, 28);
+    nameEditor.setBounds (tx, 14, 150, 28);
+    presetSave.setBounds (tx + 154, 14, 48, 28);
+    confirmSaveButton.setBounds (tx + 154, 14, 48, 28);
+    presetDelete.setBounds (tx + 206, 14, 56, 28);
+    cancelSaveButton.setBounds (tx + 206, 14, 56, 28);
+    mode.setBounds (tx + 270, 14, 146, 28);
+    analyzeButton.setBounds (tx + 422, 14, 86, 28);
+    compare.setBounds (tx + 514, 14, 172, 28);       // PROCESSED | ORIGINAL
+    statusLabel.setBounds (tx + 694, 6, kBaseW - 12 - (tx + 694), 22);
+    infoLabel.setBounds (tx + 694, 28, kBaseW - 12 - (tx + 694), 20);
 
     auto knobRow = [] (Rectangle<int> r, std::initializer_list<Component*> cs, int w)
     {
@@ -607,18 +685,23 @@ void VocalStudioAudioProcessorEditor::layoutBody()
         for (auto* c : cs) { c->setBounds (x, r.getY(), w, r.getHeight()); x += w; }
     };
 
+    // each section's ON switch sits at the right of its title (as in the other Open Studio plugins)
+    auto onSwitch = [] (ui::Toggle& t, Rectangle<int> r) { t.setBounds (r.getRight() - 54, r.getY() + 7, 42, 20); };
+
     // CLEAN
     auto c = sec ("CLEAN", { 12, 64, 290, 250 }, ui::col::accent);
+    onSwitch (cleanOn, c);
     knobRow ({ c.getX() + 10, c.getY() + 30, 270, 108 }, { &denoise, &deroom, &deplosive }, 90);
     knobRow ({ c.getX() + 55, c.getY() + 138, 180, 108 }, { &rumble, &inGain }, 90);
 
     // PITCH
     auto pt = sec ("PITCH", { 310, 64, 500, 250 }, ui::col::pitch);
-    pitchOn.setBounds (pt.getX() + 12, pt.getY() + 34, 56, 26);
-    knobRow ({ pt.getX() + 76, pt.getY() + 28, 270, 108 }, { &strength, &speed, &tolerance }, 90);
+    onSwitch (pitchOn, pt);
+    knobRow ({ pt.getX() + 48, pt.getY() + 28, 270, 108 }, { &strength, &speed, &tolerance }, 90);
     key.setBounds (pt.getX() + 362, pt.getY() + 28, 126, 46);
     scale.setBounds (pt.getX() + 362, pt.getY() + 80, 126, 46);
     pitchReadout.setBounds (pt.getX() + 362, pt.getY() + 136, 126, 34);
+    pitchTargets.setBounds (pt.getX() + 84, pt.getY() + 7, 330, 20);
     {
         const int bw = 28, by = pt.getY() + 148;
         for (int i = 0; i < 12; ++i) noteButtons[(size_t) i]->setBounds (pt.getX() + 12 + i * (bw + 1), by, bw, 26);
@@ -628,11 +711,13 @@ void VocalStudioAudioProcessorEditor::layoutBody()
 
     // TONE
     auto tn = sec ("TONE", { 818, 64, 370, 250 }, ui::col::accent);
+    onSwitch (toneOn, tn);
     knobRow ({ tn.getX() + 20, tn.getY() + 30, 330, 108 }, { &resonance, &smooth, &deess }, 110);
     knobRow ({ tn.getX() + 20, tn.getY() + 138, 330, 108 }, { &consonant, &breath, &air }, 110);
 
     // EQ
     auto e = sec ("TONE EQ", { 12, 322, 600, 220 }, ui::col::accent);
+    onSwitch (eqOn, e);
     eqDisplay.setBounds (e.getX() + 12, e.getY() + 30, 444, 108);
     for (int b = 0; b < vs::VocalEq::kBands; ++b)
     {
@@ -641,14 +726,15 @@ void VocalStudioAudioProcessorEditor::layoutBody()
         eqLabels[(size_t) b].setBounds (x, e.getY() + 196, 48, 16);
     }
     eqAmount.setBounds (e.getX() + 466, e.getY() + 36, 122, 124);
-    eqFlatButton.setBounds (e.getX() + 497, e.getY() + 178, 60, 24);
+    eqResetButton.setBounds (e.getX() + 484, e.getY() + 178, 86, 24);
 
     // DYNAMICS
     auto d = sec ("DYNAMICS", { 620, 322, 300, 220 }, ui::col::dyn);
-    knobRow ({ d.getX() + 2, d.getY() + 40, 148, 120 }, { &rider, &compAmt }, 74);
+    onSwitch (dynOn, d);
+    knobRow ({ d.getX() + 2, d.getY() + 40, 140, 120 }, { &rider, &compAmt }, 70);
     {
-        int x = d.getX() + 150;
-        for (auto* m : { &riderMeter, &compMeter, &deessMeter, &plosiveMeter, &consonantMeter }) { m->setBounds (x, d.getY() + 30, 30, 176); x += 29; }
+        int x = d.getX() + 138;
+        for (auto* m : { &riderMeter, &compMeter, &deessMeter, &plosiveMeter, &consonantMeter, &breathMeter }) { m->setBounds (x, d.getY() + 30, 28, 176); x += m == &riderMeter ? 31 : 25; }
     }
 
     // OUTPUT
@@ -661,6 +747,7 @@ void VocalStudioAudioProcessorEditor::layoutBody()
 
     // SPACE
     auto s = sec ("SPACE", { 12, 550, 1176, 160 }, ui::col::space);
+    onSwitch (spaceOn, s);
     revType.setBounds (s.getX() + 14, s.getY() + 32, 96, 110);
     knobRow ({ s.getX() + 118, s.getY() + 30, 344, 120 }, { &revMix, &revDecay, &revPreDelay, &revDuck }, 86);
     dlyOn.setBounds (s.getX() + 490, s.getY() + 40, 74, 28);
@@ -839,7 +926,7 @@ void VocalStudioAudioProcessorEditor::timerCallback()
     const auto& m = proc.meters;
     inMeter.setDb (m.in.load()); outMeter.setDb (m.out.load()); limMeter.setDb (m.limiter.load());
     riderMeter.setDb (m.rider.load()); compMeter.setDb (m.comp.load());
-    deessMeter.setDb (m.deess.load()); plosiveMeter.setDb (m.plosive.load()); consonantMeter.setDb (m.consonant.load());
+    deessMeter.setDb (m.deess.load()); plosiveMeter.setDb (m.plosive.load()); consonantMeter.setDb (m.consonant.load()); breathMeter.setDb (m.breath.load());
     eqDisplay.repaint();
 
     // pitch readout
@@ -857,17 +944,42 @@ void VocalStudioAudioProcessorEditor::timerCallback()
         noteButtons[(size_t) pc]->setColour (TextButton::textColourOnId, (nt >= 0 && nt % 12 == pc) ? Colours::white : Colours::black);
     // a section that's off shows its controls dimmed (they can still be set in advance)
     auto dimUnless = [] (bool active, std::initializer_list<Component*> cs) { for (auto* c : cs) c->setAlpha (active ? 1.0f : 0.35f); };
-    dimUnless (pOn, { &strength, &speed, &tolerance, &key, &scale, &pitchReadout });
-    for (auto& b : noteButtons) b->setAlpha (pOn ? 1.0f : 0.35f);
-    dimUnless (revType.index() != 0, { &revMix, &revDecay, &revPreDelay, &revDuck });
-    dimUnless (proc.apvts.getRawParameterValue (IDs::dlyOn)->load() > 0.5f, { &dlySync, &dlyTime, &dlyNote, &dlyFeedback, &dlyMix, &dlyDuck, &dlyWidth });
+    auto on = [this] (const char* id) { return proc.apvts.getRawParameterValue (id)->load() > 0.5f; };
+    const bool clOn = on (IDs::cleanOn), tnOn = on (IDs::toneOn), qOn = on (IDs::eqOn), dyOn = on (IDs::dynOn), spOn = on (IDs::spaceOn);
+    dimUnless (clOn, { &denoise, &deroom, &deplosive, &rumble, &plosiveMeter });          // (Input stays: it's a level)
+    // which notes pitch correction uses: the Scale's notes in the Key, and of those the ones switched on
+    // (the corrector's own rule; none at all = every note)
+    const int keyI = (int) proc.apvts.getRawParameterValue (IDs::key)->load();
+    const int scaleI = (int) proc.apvts.getRawParameterValue (IDs::scale)->load();
+    int inScale = 0, used = 0;
+    for (int i = 0; i < 12; ++i) if ((vs::Scales::mask (scaleI) >> i) & 1) inScale |= 1 << ((i + keyI) % 12);
+    for (int pc = 0; pc < 12; ++pc)
+        if (((inScale >> pc) & 1) != 0 && proc.apvts.getRawParameterValue (IDs::note (pc))->load() > 0.5f) used |= 1 << pc;
+    const int nScale = countNumberOfBits ((uint32) inScale), nUsed = countNumberOfBits ((uint32) used);
+    String targets;
+    if (nUsed == 0) targets = "Corrects to all 12 notes (no allowed note is switched on)";
+    else if (scaleI == 0) targets = nUsed == 12 ? String ("Corrects to all 12 notes (Chromatic)") : "Corrects to " + String (nUsed) + " of 12 notes (Chromatic)";
+    else targets = "Corrects to " + String (vs::Scales::noteName (keyI)) + " " + vs::Scales::name (scaleI) + ": "
+                   + (nUsed == nScale ? String (nUsed) + " notes" : String (nUsed) + " of " + String (nScale) + " notes");
+    pitchTargets.setText (targets, dontSendNotification);
+    dimUnless (pOn, { &strength, &speed, &tolerance, &scale, &pitchReadout, &pitchTargets });
+    dimUnless (pOn && scaleI != 0, { &key });                          // the key doesn't matter with Chromatic
+    for (int pc = 0; pc < 12; ++pc)                                    // notes outside the Scale aren't used
+        noteButtons[(size_t) pc]->setAlpha (! pOn ? 0.35f : ((inScale >> pc) & 1) != 0 ? 1.0f : 0.3f);
+    dimUnless (tnOn, { &resonance, &smooth, &deess, &consonant, &breath, &air, &deessMeter, &consonantMeter, &breathMeter });
+    dimUnless (qOn, { &eqDisplay, &eqAmount, &eqResetButton });
+    for (int b = 0; b < vs::VocalEq::kBands; ++b) { eqSliders[(size_t) b].setAlpha (qOn ? 1.0f : 0.35f); eqLabels[(size_t) b].setAlpha (qOn ? 1.0f : 0.35f); }
+    dimUnless (dyOn, { &rider, &compAmt, &riderMeter, &compMeter });
+    dimUnless (spOn, { &revType, &dlyOn, &doubler });
+    dimUnless (spOn && revType.index() != 0, { &revMix, &revDecay, &revPreDelay, &revDuck });
+    dimUnless (spOn && on (IDs::dlyOn), { &dlySync, &dlyTime, &dlyNote, &dlyFeedback, &dlyMix, &dlyDuck, &dlyWidth });
 
     int k; bool minor; float conf;
     proc.detectedKey (k, minor, conf);
     useKeyButton.setAlpha (proc.detectedKeyUsable() ? 1.0f : 0.4f);   // usable once a key is detected
-    detectedLabel.setText (conf >= 0.05f ? String ("Detected: ") + vs::Scales::noteName (k) + (minor ? " minor" : " major")
+    detectedLabel.setText (conf >= 0.05f ? String ("Heard: ") + vs::Scales::noteName (k) + (minor ? " minor" : " major")
                                              + "  (" + String ((int) (conf * 100)) + "% sure)"
-                                       : String ("Detected key: listening..."), dontSendNotification);
+                                       : String ("Heard key: listening..."), dontSendNotification);
 
     // delay: time knob or note value
     const bool sync = proc.apvts.getRawParameterValue (IDs::dlySync)->load() > 0.5f;
@@ -877,14 +989,93 @@ void VocalStudioAudioProcessorEditor::timerCallback()
     const double lat = proc.chainLatency() / proc.getSampleRate() * 1000.0;
     String info;
     // (the mode is in the Mode box; "original" = how far ORIGINAL is turned to match the processed level)
-    info << "latency " << (lat < 100 ? String (lat, 1) : String (roundToInt (lat))) << " ms  |  "
+    info << "latency " << (lat < 100 ? String (lat, 1) : String (roundToInt (lat))) << " ms | "
          << (proc.isMixMode() ? (proc.neuralActive() ? "neural denoiser" : "spectral denoiser (" + vs::DeepFilter::status().message + ")") : "spectral denoiser")
-         << "  |  original " << (m.matchDb.load() > 0.05f ? "+" : "") << String (m.matchDb.load(), 1) << " dB";
+         << " | original " << (m.matchDb.load() > 0.05f ? "+" : "") << String (m.matchDb.load(), 1) << " dB";
     infoLabel.setText (info, dontSendNotification);
     if (proc.isAnalyzing())
         setStatus ("Analyzing... " + String (proc.analyzeSeconds(), 0) + " s of voice so far. Click ANALYZE again to apply.", ui::col::accent, 600);
     else if (statusTicks > 0 && --statusTicks == 0) statusLabel.setText ({}, dontSendNotification);
     analyzeButton.setToggleState (proc.isAnalyzing(), dontSendNotification);
-    if (presetBox.getSelectedId() != proc.getCurrentProgram() + 1) presetBox.setSelectedId (proc.getCurrentProgram() + 1, dontSendNotification);
+    // presets: the name shows "(edited)" once a knob moves; the list follows files added or removed elsewhere
+    if (deleteArmTicks > 0 && --deleteArmTicks == 0) presetDelete.setButtonText ("Delete");
+    if (++rescanTicks >= 60 && ! presetBox.isPopupActive())
+    {
+        rescanTicks = 0;
+        if (proc.getUserPresetNames() != userPresetNames) refreshPresetBox();
+    }
+    updatePresetDisplay();
     if (fileUi) updateFileStrip();
+}
+
+//==============================================================================
+void VocalStudioAudioProcessorEditor::refreshPresetBox()
+{
+    userPresetNames = proc.getUserPresetNames();
+    presetBox.clear (dontSendNotification);
+    presetBox.addSectionHeading ("Factory");
+    for (int i = 0; i < proc.getNumPrograms(); ++i) presetBox.addItem (proc.getProgramName (i), i + 1);
+    presetBox.addSeparator();
+    presetBox.addSectionHeading ("My Presets");
+    if (userPresetNames.isEmpty())
+    {
+        presetBox.addItem ("(none yet: press Save)", kUserIdBase - 1);
+        presetBox.setItemEnabled (kUserIdBase - 1, false);
+    }
+    for (int i = 0; i < userPresetNames.size(); ++i) presetBox.addItem (userPresetNames[i], kUserIdBase + i);
+    updatePresetDisplay();
+}
+
+void VocalStudioAudioProcessorEditor::updatePresetDisplay()
+{
+    if (presetBox.isPopupActive()) return;
+    const bool isUser = proc.isCurrentPresetUser();
+    const auto name = proc.getCurrentPresetName();
+    const int id = isUser ? (userPresetNames.contains (name) ? kUserIdBase + userPresetNames.indexOf (name) : 0)
+                          : proc.getCurrentProgram() + 1;
+    const bool modified = proc.isPresetModified();
+    const bool deleted = isUser && id == 0;
+    const String text = (name.isEmpty() ? String ("Presets") : name) + (deleted ? "  (deleted)" : modified ? "  (edited)" : "");
+    // edited: custom text (nothing ticked), so picking the preset again goes back to it
+    if (modified || id == 0) { if (presetBox.getText() != text) presetBox.setText (text, dontSendNotification); }
+    else if (presetBox.getSelectedId() != id) presetBox.setSelectedId (id, dontSendNotification);
+    presetDelete.setEnabled (isUser && userPresetNames.contains (name));
+}
+
+void VocalStudioAudioProcessorEditor::showSaveBar (bool show)
+{
+    overwriteArmed = false;
+    confirmSaveButton.setButtonText ("Save");
+    presetBox.setVisible (! show);
+    presetSave.setVisible (! show);
+    presetDelete.setVisible (! show);
+    nameEditor.setVisible (show);
+    confirmSaveButton.setVisible (show);
+    cancelSaveButton.setVisible (show);
+    if (show)
+    {
+        nameEditor.setText (proc.isCurrentPresetUser() ? proc.getCurrentPresetName() : String(), false);
+        nameEditor.selectAll();
+        nameEditor.grabKeyboardFocus();
+    }
+}
+
+void VocalStudioAudioProcessorEditor::commitSave()
+{
+    const auto name = File::createLegalFileName (nameEditor.getText().trim());
+    if (name.isEmpty()) { setStatus ("Type a name for your preset.", ui::col::accent, 4); return; }
+    if (proc.userPresetExists (name) && ! overwriteArmed)
+    {
+        overwriteArmed = true;
+        confirmSaveButton.setButtonText ("Replace");
+        setStatus ("\"" + name + "\" exists: click Replace to overwrite it.", ui::col::accent, 6);
+        return;
+    }
+    if (proc.saveUserPreset (name))
+    {
+        showSaveBar (false);
+        refreshPresetBox();
+        setStatus ("Saved \"" + name + "\".", ui::col::good);
+    }
+    else setStatus ("Couldn't save to " + VocalStudioAudioProcessor::getUserPresetFolder().getFullPathName(), ui::col::hot, 10);
 }

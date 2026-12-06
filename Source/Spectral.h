@@ -11,7 +11,7 @@
 //  - smoothing: dynamic control of the 2-5 kHz "harsh" region against the rest of the voice
 //  - de-essing: sibilant energy above ~4.5 kHz compared with the voice's long-term level; only the
 //    sibilant band is reduced, so the rest of the voice is not dulled
-//  - breath control: long, quiet, noise-like events between phrases are turned down
+//  (breaths are turned down by BreathControl, Breath.h)
 // It also measures the long-term spectrum for the Analyze (auto-EQ) function and publishes a
 // gain-reduction curve for the display. sqrt-Hann windows, 75 % overlap.
 
@@ -31,7 +31,6 @@ public:
         float resonance = 0.0f;   // 0..1
         float smooth = 0.0f;      // 0..1
         float deess = 0.0f;       // 0..1
-        float breath = 0.0f;      // 0..1
     };
 
     static constexpr int kDisplayPoints = 64;
@@ -56,12 +55,13 @@ public:
         const size_t B = (size_t) nb;
         ps.assign (B, 0.0f); noiseEst.assign (B, 0.0f); minCur.assign (B, 1e10f); minWin.assign (B * (size_t) kMinSubs, 1e10f);
         gPrev.assign (B, 1.0f); gNr.assign (B, 1.0f); gRev.assign (B, 1.0f); gRes.assign (B, 1.0f); gTotal.assign (B, 1.0f);
-        resGr.assign (B, 0.0f); resLong.assign (B, 0.0f); lDb.assign (B, -120.0f); s1.assign (B, 0.0f); s2.assign (B, 0.0f); pre.assign (B + 1, 0.0);
+        resGr.assign (B, 0.0f); resHeld.assign (B, 0.0f); resLong.assign (B, 0.0f); lDb.assign (B, -120.0f); s1.assign (B, 0.0f); s2.assign (B, 0.0f); pre.assign (B + 1, 0.0); pre2.assign (B + 1, 0.0);
         const double frameSec = hop / fs;
+        resFrameSec = (float) frameSec;
         late = std::max (1, (int) std::lround (0.06 / frameSec));
         psHist.assign (B * (size_t) (late + 1), 0.0f);
         // log-frequency smoothing windows (bins), 1/3 octave and 1.5 octaves
-        lo1.resize (B); hi1.resize (B); lo2.resize (B); hi2.resize (B);
+        lo1.resize (B); hi1.resize (B); lo2.resize (B); hi2.resize (B); lo3.resize (B); hi3.resize (B); lo4.resize (B); hi4.resize (B);
         for (int k = 0; k < nb; ++k)
         {
             const double kk = std::max (1, k);
@@ -69,12 +69,18 @@ public:
             hi1[(size_t) k] = std::min (nb - 1, (int) std::ceil (kk * std::pow (2.0, 1.0 / 6.0)));
             lo2[(size_t) k] = std::max (1, (int) std::floor (kk * std::pow (2.0, -0.75)));
             hi2[(size_t) k] = std::min (nb - 1, (int) std::ceil (kk * std::pow (2.0, 0.75)));
+            // Resonance (1.3.9): +-1/12 octave (at least +-1 bin) against +-1/2 octave
+            lo3[(size_t) k] = std::max (1, std::min (k - 1, (int) std::floor (kk * std::pow (2.0, -1.0 / 12.0))));
+            hi3[(size_t) k] = std::min (nb - 1, std::max (k + 1, (int) std::ceil (kk * std::pow (2.0, 1.0 / 12.0))));
+            lo4[(size_t) k] = std::max (1, (int) std::floor (kk * std::pow (2.0, -0.5)));
+            hi4[(size_t) k] = std::min (nb - 1, (int) std::ceil (kk * std::pow (2.0, 0.5)));
         }
         binHz = (float) (fs / N);
         // per-frame time constants
         auto fc = [&] (double sec) { return (float) (1.0 - std::exp (-frameSec / sec)); };
         cResLong = fc (2.0);
-        cPs = fc (0.02); cAtt = fc (0.004); cRel = fc (0.08); cDeRel = fc (0.03); cLong = fc (3.0); cBreath = fc (0.04);
+        cRoomDown = fc (0.015); cRoomUp = fc (0.045);
+        cPs = fc (0.02); cAtt = fc (0.004); cRel = fc (0.08); cDeRel = fc (0.03); cLong = fc (3.0);
         subLen = std::max (1, (int) std::lround (0.4 / frameSec));
         gFloorLen = std::max (1, (int) std::lround (1.0 / frameSec));
         lowLen = std::max (1, (int) std::lround (2.0 / frameSec));
@@ -94,13 +100,13 @@ public:
         std::fill (minCur.begin(), minCur.end(), 1e10f);
         std::fill (minWin.begin(), minWin.end(), 1e10f);
         std::fill (gPrev.begin(), gPrev.end(), 1.0f);
-        std::fill (resGr.begin(), resGr.end(), 0.0f);
+        std::fill (resGr.begin(), resGr.end(), 0.0f); std::fill (resHeld.begin(), resHeld.end(), 0.0f);
         std::fill (resLong.begin(), resLong.end(), 0.0f);
         std::fill (psHist.begin(), psHist.end(), 0.0f);
         for (auto* g : { &gNr, &gRev, &gRes, &gTotal }) std::fill (g->begin(), g->end(), 1.0f);
         fill = 0; frames = 0; subPos = 0; subIdx = 0; histIdx = 0;
         gFloorWin.fill (1000.0f); gFloorCur = 1000.0f; gFloorSub = 0; gFloorIdx = 0; guardMix = 0.0f; lowFrames = 0;
-        vLong = -30.0f; smoothGr = 0.0f; deessGr = 0.0f; breathGr = 0.0f; breathHold = 0.0f; harshLong = 0.0f;
+        vLong = -30.0f; smoothGr = 0.0f; deessGr = 0.0f; harshLong = 0.0f;
         qPos = 0;
     }
 
@@ -116,7 +122,7 @@ public:
 
     // display: gain reduction (dB, <= 0) at 64 log-spaced points 50 Hz .. 16 kHz
     std::array<std::atomic<float>, kDisplayPoints> displayGr {};
-    std::atomic<float> deessDb { 0.0f }, breathDb { 0.0f };
+    std::atomic<float> deessDb { 0.0f };
 
     void process (float* x, int n)
     {
@@ -140,7 +146,7 @@ private:
         fft.forwardReal (frame.data(), X.data());
         ++frames;
         const bool active = prm.noise > 0 || prm.deroom > 0 || prm.resonance > 0 || prm.smooth > 0
-                            || prm.deess > 0 || prm.breath > 0 || analyzing;
+                            || prm.deess > 0 || analyzing;
         const float scale = 4.0f / ((float) N * (float) N);   // power, roughly dBFS for a full-scale sine
         double eTot = 0, eSib = 0, eHarsh = 0, eRef = 0, logSum = 0, linSum = 0; int flatN = 0;
         for (int k = 0; k < nb; ++k)
@@ -175,12 +181,17 @@ private:
             resonances();
             const float sibDb = 10.0f * std::log10 ((float) eSib + 1e-12f);
             const float sibRatio = (float) (eSib / (eTot + 1e-12));
-            // de-ess: sibilance louder than the voice's usual level, and dominating the frame
+            // de-ess: the sibilant band dominating the frame (faded in from 25 to 40 % of its energy) and above a
+            // threshold under the voice's usual level (vLong, which follows the loud frames). Real esses sit about 21 dB below
+            // the singing's RMS (loud ones ~10 dB; a real lead vocal, 1.3.8), about 31 / 20 dB below vLong: threshold
+            // 39 dB below vLong at 40 %, 44 dB at 100 % (set with VocalTest's real-level S test).
+            // (Up to 1.3.7 it was 0 / -6 dB, which only test bursts louder than any real S reached.)
             float dTarget = 0.0f;
-            if (prm.deess > 0.0f && sibRatio > 0.3f)
+            if (prm.deess > 0.0f && sibRatio > 0.25f)
             {
-                const float thr = vLong - 6.0f + 10.0f * (1.0f - prm.deess);
-                dTarget = std::min (16.0f * prm.deess + 2.0f, std::max (0.0f, (sibDb - thr) * (0.8f + 0.6f * prm.deess)));
+                const float thr = vLong - 44.0f + 9.0f * (1.0f - prm.deess);
+                const float share = std::min (1.0f, (sibRatio - 0.25f) / 0.15f);
+                dTarget = std::min (16.0f * prm.deess + 2.0f, std::max (0.0f, (sibDb - thr) * (0.8f + 0.6f * prm.deess)) * share);
             }
             deessGr += (dTarget > deessGr ? 1.0f : cDeRel) * (dTarget - deessGr);
             // smoothing: 2-5 kHz relative to 300 Hz-2 kHz, above its own long-term balance
@@ -192,14 +203,8 @@ private:
                 sTarget = std::clamp ((harsh - harshLong - 1.0f) * 1.2f * prm.smooth + 1.5f * prm.smooth, 0.0f, 6.0f * prm.smooth);
             }
             smoothGr += (sTarget > smoothGr ? cAtt * 4.0f : cRel) * (sTarget - smoothGr);
-            // breath: quiet, noisy (flat), not sibilant, and lasting
-            const bool breathy = prm.breath > 0 && totDb < vLong - 14.0f && totDb > vLong - 50.0f && flat > 0.25f && sibRatio < 0.4f;
-            breathHold = breathy ? std::min (1.0f, breathHold + (float) hop / (float) (0.08 * sr)) : 0.0f;
-            const float bTarget = breathHold >= 1.0f ? 14.0f * prm.breath : 0.0f;
-            breathGr += cBreath * (bTarget - breathGr);
-            deessDb.store (-deessGr); breathDb.store (-breathGr);
+            deessDb.store (-deessGr);
 
-            const float sGain = dbToGain (-breathGr);
             for (int k = 0; k < nb; ++k)
             {
                 const float f = k * binHz;
@@ -209,7 +214,7 @@ private:
                 // smoothing region 1.8-5.5 kHz, raised-cosine shape
                 if (smoothGr > 0.0f && f > 1800.0f && f < 5500.0f)
                     gdb -= smoothGr * (float) (0.5 - 0.5 * std::cos (2.0 * kPiD * (std::log2 (f / 1800.0f) / std::log2 (5500.0 / 1800.0))));
-                const float g = gNr[(size_t) k] * gRev[(size_t) k] * gRes[(size_t) k] * dbToGain (gdb) * sGain;
+                const float g = gNr[(size_t) k] * gRev[(size_t) k] * gRes[(size_t) k] * dbToGain (gdb);
                 gTotal[(size_t) k] = std::max (g, 0.003f);
             }
             for (int k = 0; k < nb; ++k) X[(size_t) k] *= gTotal[(size_t) k];
@@ -219,7 +224,7 @@ private:
         else if ((frames & 7) == 0)
         {
             for (auto& d : displayGr) d.store (0.0f);
-            deessDb.store (0.0f); breathDb.store (0.0f);
+            deessDb.store (0.0f);
         }
 
         fft.inverseReal (X.data(), tmp.data());
@@ -318,47 +323,72 @@ private:
         const double rt60 = 0.5;
         const double delta = 3.0 * std::log (10.0) / rt60;
         const float decay = (float) std::exp (-2.0 * delta * late * hop / sr);
-        const float beta = 1.6f * prm.deroom;
-        const float floorG = dbToGain (-14.0f * prm.deroom);
+        const float beta = 1.3f * prm.deroom;                  // 1.3.9: 100 % = about 80 % before (1.6, -14 dB)
+        const float floorG = dbToGain (-12.0f * prm.deroom);
+        // 1.3.9: the late (room) power and the present power are compared over 1/3 octave (+-1/6), not per bin,
+        // and the gain glides with time constants in seconds (10 ms down, 30 ms up, the same in both modes).
+        // Per bin, vibrato moving a harmonic from bin to bin made the gain flutter: the "warble" heard at
+        // high settings.
+        pre[0] = 0.0; pre2[0] = 0.0;
         for (int k = 0; k < nb; ++k)
         {
-            const float pl = decay * psHist[(size_t) old * B + (size_t) k];
-            const float p = ps[(size_t) k] + 1e-14f;
-            const float g = std::max (floorG, 1.0f - beta * pl / p);
+            pre[(size_t) k + 1] = pre[(size_t) k] + ps[(size_t) k];
+            pre2[(size_t) k + 1] = pre2[(size_t) k] + psHist[(size_t) old * B + (size_t) k];
+        }
+        for (int k = 0; k < nb; ++k)
+        {
+            const size_t lo = (size_t) lo1[(size_t) k], hi = (size_t) hi1[(size_t) k] + 1;
+            const double pl = decay * (pre2[hi] - pre2[lo]);
+            const double p = pre[hi] - pre[lo] + 1e-14;
+            const float g = std::max (floorG, (float) (1.0 - beta * pl / p));
             float& gr = gRev[(size_t) k];
-            gr += (g < gr ? 0.6f : 0.25f) * (g - gr);
+            gr += (g < gr ? cRoomDown : cRoomUp) * (g - gr);
         }
     }
 
     void resonances()
     {
         if (prm.resonance <= 0.0f) { std::fill (gRes.begin(), gRes.end(), 1.0f); return; }
-        // prefix sums of the spectrum in dB, for the two log-frequency averages
-        pre[0] = 0.0;
+        // prefix sums of the power spectrum. 1.3.9: a narrow (1/6 octave) power average against a 1-octave one, so
+        // one ringing frequency stands out while a broad formant doesn't (it was 1/3 against 1.5 octaves of dB
+        // values, which saw formants as "resonances" and missed narrow peaks)
+        // The 1-octave reference averages the dB values (a geometric mean), so one peak can't drag it up the way it
+        // drags a power average.
+        pre[0] = 0.0; pre2[0] = 0.0;
         for (int k = 0; k < nb; ++k)
         {
-            lDb[(size_t) k] = 10.0f * std::log10 (std::norm (X[(size_t) k]) + 1e-12f);
-            pre[(size_t) k + 1] = pre[(size_t) k] + lDb[(size_t) k];
+            const double pw = (double) std::norm (X[(size_t) k]);
+            pre[(size_t) k + 1] = pre[(size_t) k] + pw;
+            pre2[(size_t) k + 1] = pre2[(size_t) k] + 10.0 * std::log10 (pw + 1e-20);
         }
         for (int k = 1; k < nb; ++k)
         {
-            s1[(size_t) k] = (float) ((pre[(size_t) hi1[(size_t) k] + 1] - pre[(size_t) lo1[(size_t) k]]) / (hi1[(size_t) k] - lo1[(size_t) k] + 1));
-            s2[(size_t) k] = (float) ((pre[(size_t) hi2[(size_t) k] + 1] - pre[(size_t) lo2[(size_t) k]]) / (hi2[(size_t) k] - lo2[(size_t) k] + 1));
+            const int a = lo3[(size_t) k], b = hi3[(size_t) k], c = lo4[(size_t) k], d = hi4[(size_t) k];
+            s1[(size_t) k] = (float) (10.0 * std::log10 ((pre[(size_t) b + 1] - pre[(size_t) a]) / (b - a + 1) + 1e-20));
+            s2[(size_t) k] = (float) ((pre2[(size_t) d + 1] - pre2[(size_t) c]) / (d - c + 1));
         }
         const float depth = prm.resonance;
-        const float thr = 5.0f - 2.0f * depth;
+        const float thr = resThr0 - resThrSlope * depth;
         for (int k = 0; k < nb; ++k)
         {
             const float f = k * binHz;
-            float w = 0.0f;                    // where resonances matter: weight 1 from 1 to 8 kHz
-            if (f > 150.0f && f < 14000.0f) w = f < 1000.0f ? 0.35f + 0.65f * (f - 150.0f) / 850.0f : (f > 8000.0f ? 1.0f - (f - 8000.0f) / 6000.0f : 1.0f);
-            // the voice's own steady shape (formants, a held note) is part of its sound and the EQ's
-            // job: only what rises above its usual shape (slow average, ~2 s) is a resonance to tame
+            // where ringing resonances live: from 1.2 kHz (faded in from 700 Hz) to 8 kHz. 1.3.9: below that it
+            // was cutting the vowels' first formant as they changed (the voice got thinner / muddier, ~2 dB off overall).
+            float w = 0.0f;
+            if (f > 700.0f && f < 14000.0f) w = f < 1200.0f ? (f - 700.0f) / 500.0f : (f > 8000.0f ? 1.0f - (f - 8000.0f) / 6000.0f : 1.0f);
+            // the voice's own shape (formants as the vowels change, a held note) is part of its sound and the EQ's
+            // job: only what rises well above its usual peaks is a resonance to tame. The slow reference rises with
+            // a 2 s time constant and falls 4x slower, so it sits near the top of the vowels' variation.
             const float raw = s1[(size_t) k] - s2[(size_t) k];
             float& lt = resLong[(size_t) k];
-            if (frameLoud) lt += cResLong * (raw - lt);
+            if (frameLoud) lt += (raw > lt ? cResLong : 0.25f * cResLong) * (raw - lt);
             const float excess = raw - std::max (0.0f, lt) - thr;
-            const float target = (k == 0 || excess <= 0.0f) ? 0.0f : std::min (10.0f * depth, excess * (0.5f + 0.5f * depth) * w);
+            // 1.3.10: a ring stays put; the peaks that make a voice clear move with every vowel and consonant. A
+            // peak counts only once it has held for 80 ms, fully from 160 ms (a quick dip in between is forgiven).
+            float& held = resHeld[(size_t) k];
+            held = excess > 0.0f ? held + resFrameSec : std::max (0.0f, held - 2.0f * resFrameSec);
+            const float persist = std::clamp ((held - 0.08f) / 0.08f, 0.0f, 1.0f);
+            const float target = (k == 0 || excess <= 0.0f || w <= 0.0f) ? 0.0f : std::min (resMax * depth, excess * (0.5f + 0.5f * depth) * w) * persist;
             float& gr = resGr[(size_t) k];
             gr += (target > gr ? cAtt * 3.0f : cRel) * (target - gr);
             gRes[(size_t) k] = dbToGain (-gr);
@@ -403,13 +433,16 @@ private:
     Fft fft;
     std::vector<float> win, inBuf, ola, frame, outQ, tmp;
     std::vector<std::complex<float>> X;
-    std::vector<float> ps, noiseEst, minCur, minWin, gPrev, gNr, gRev, gRes, gTotal, resGr, resLong, lDb, s1, s2, psHist;
+    std::vector<float> ps, noiseEst, minCur, minWin, gPrev, gNr, gRev, gRes, gTotal, resGr, resHeld, resLong, lDb, s1, s2, psHist;
+    float resFrameSec = 0.01f;
     bool frameLoud = false;
     float cResLong = 0.01f;
-    std::vector<double> pre;
-    std::vector<int> lo1, hi1, lo2, hi2;
-    float cPs = 0.1f, cAtt = 0.5f, cRel = 0.05f, cDeRel = 0.1f, cLong = 0.001f, cBreath = 0.1f;
-    float vLong = -30.0f, smoothGr = 0, deessGr = 0, breathGr = 0, breathHold = 0, harshLong = 0;
+    std::vector<double> pre, pre2;
+    float cRoomDown = 0.6f, cRoomUp = 0.25f;
+    float resThr0 = 10.0f, resThrSlope = 0.0f, resMax = 8.0f;     // Resonance: threshold (dB above the usual peaks; 1.3.10: the same at every amount) and most it takes
+    std::vector<int> lo1, hi1, lo2, hi2, lo3, hi3, lo4, hi4;
+    float cPs = 0.1f, cAtt = 0.5f, cRel = 0.05f, cDeRel = 0.1f, cLong = 0.001f;
+    float vLong = -30.0f, smoothGr = 0, deessGr = 0, harshLong = 0;
     int qPos = 0;
     Params prm;
     bool analyzing = false;
